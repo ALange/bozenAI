@@ -1,6 +1,6 @@
-prompt 0: 200 tokens in 83 rounds (2.41 tok/round)     | identical to plain greedy: 200/200
+prompt 0: 200 tokens in 85 rounds (2.35 tok/round)     | identical to plain greedy: 200/200
 prompt 1: 200 tokens in 87 rounds (2.30 tok/round)     | identical to plain greedy: 200/200
-prompt 2: 156 tokens in 58 rounds (2.69 tok/round)     | identical to plain greedy: 156/156
-prompt 3: 200 tokens in 89 rounds (2.25 tok/round)     | identical to plain greedy: 200/200
-prompt 4: 143 tokens in 56 rounds (2.55 tok/round)     | identical to plain greedy: 143/143
-prompt 5: 200 tokens in 94 rounds (2.13 tok/round)     | identical to plain greedy: 200/200
+prompt 2: 200 tokens in 62 rounds (3.23 tok/round)     | identical to plain greedy: 200/200
+prompt 3: 200 tokens in 82 rounds (2.44 tok/round)     | identical to plain greedy: 200/200
+prompt 4: 129 tokens in 52 rounds (2.48 tok/round)     | identical to plain greedy: 129/129
+prompt 5: 200 tokens in 91 rounds (2.20 tok/round)     | identical to plain greedy: 200/200

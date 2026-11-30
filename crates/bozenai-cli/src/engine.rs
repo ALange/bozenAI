@@ -86,6 +86,8 @@ struct Flash {
 enum FlashMode {
     Spec(mtp::Mtp<'static>),
     Plain(Sampler),
+    /// no MTP head in the checkpoint (e.g. a GGUF exported with --no-mtp): plain decode with each request's sampling
+    NoMtp,
 }
 
 impl Engine for Flash {
@@ -101,6 +103,16 @@ impl Engine for Flash {
             FlashMode::Plain(sampler) => return crate::arch::qwen4_exp::plain::generate(
                 &self.model, &mut self.kernels, &self.dev, &self.scratch, req.ids, req.max_tokens,
                 req.ctx, sampler, emit),
+            FlashMode::NoMtp => {
+                // greedy when the request has no sampling settings (spec_sampling's convention)
+                let mut sampler = match req.sampling {
+                    Some((temp, top_p, top_k, seed)) => Sampler { temp, top_k: top_k as usize, top_p, rng: (seed as u64) | 1 },
+                    None => Sampler { temp: 0.0, top_k: 1, top_p: 1.0, rng: 1 },
+                };
+                return crate::arch::qwen4_exp::plain::generate(
+                    &self.model, &mut self.kernels, &self.dev, &self.scratch, req.ids, req.max_tokens,
+                    req.ctx, &mut sampler, emit);
+            }
         };
         set_sampling(req.sampling);
         let (n, rounds, prefill, decode) = spec_generate(&self.model, mtp, &mut self.kernels,
@@ -121,7 +133,14 @@ pub fn load_for_generate(path: &Path, dev: &Device, ctx: usize, plain: Option<Sa
             let model = model::Model::load(store)?;
             let mode = match plain {
                 Some(sampler) => FlashMode::Plain(sampler),
-                None => FlashMode::Spec(load_mtp(store, dev, path)?),
+                None => match load_mtp(store, dev, path) {
+                    Ok(m) => FlashMode::Spec(m),
+                    Err(e) if store.ck.tensors.keys().all(|k| !k.starts_with("mtp.")) => {
+                        eprintln!("[no MTP head in this checkpoint ({e}); plain decode without speculation]");
+                        FlashMode::NoMtp
+                    }
+                    Err(e) => return Err(e),
+                },
             };
             let mut scratch = model::Scratch::new(dev, prefill_chunk())?;
             scratch.ensure_prefill(dev, ctx)?;

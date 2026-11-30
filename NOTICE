@@ -22,6 +22,17 @@ oMLX (https://github.com/jundot/omlx), Apache License 2.0 - see licenses/oMLX-LI
     Follows the design of oMLX's qwen35_packed_linear (tile-repacked native-int4 tensor-unit verify GEMM).
 These files were modified from the originals; the changes are described in their header comments.
 
+llama.cpp / ggml (https://github.com/ggml-org/llama.cpp), MIT License, Copyright (c) 2023-2026 The ggml authors - see
+licenses/ggml-LICENSE-MIT.txt:
+- crates/weights/src/gguf_dequant.rs
+    Dequantizers for the GGML block formats (Q4_0 ... Q6_K, IQ1_S ... IQ4_XS, TQ1_0/TQ2_0, MXFP4), ported from
+    ggml/src/ggml-quants.c `dequantize_row_*`.
+- crates/weights/src/gguf_grids.rs
+    The IQ / FP4 lookup tables (iq1s_grid, iq2xxs_grid, iq2xs_grid, iq2s_grid, iq3xxs_grid, iq3s_grid, ksigns_iq2xs,
+    kmask_iq2xs, kvalues_iq4nl, kvalues_fp4), copied verbatim from ggml/src/ggml-common.h.
+The GGUF tensor-name mapping and its inverse transforms (crates/bozenai-cli/src/arch/*/gguf.rs) follow llama.cpp's
+converter (convert_hf_to_gguf.py, conversion/qwen.py, conversion/qwen4exp.py).
+
 MLX (https://github.com/ml-explore/mlx), MIT License, Copyright (c) 2023 Apple Inc. - see licenses/MLX-LICENSE-MIT.txt:
 - crates/kernels/src/qwen35/msl/qgemm.metal (qmm_tgp, qmm_stg), crates/kernels/src/qwen35/msl/qverify.metal (qverify),
   crates/kernels/src/qwen35/msl/attn_flash.metal (attn_fa, attn_fa1)

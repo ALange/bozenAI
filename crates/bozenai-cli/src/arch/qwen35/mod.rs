@@ -1,6 +1,7 @@
 //! Qwen3.8-27B (`qwen3_5` text model): 64 dense layers, 48 gated-delta-net + 16 full-attention, SwiGLU MLP, 4-bit g64 weights.
 pub mod attn;
 pub mod gdn;
+pub mod gguf;
 pub mod mlp;
 pub mod model;
 pub mod mtp;

@@ -1,5 +1,6 @@
 pub mod attn;
 pub mod gdn;
+pub mod gguf;
 pub mod hc;
 pub mod model;
 pub mod moe;

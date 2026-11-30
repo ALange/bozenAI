@@ -11,20 +11,13 @@ struct Node<K, V> {
     next: Option<Rc<RefCell<Node<K, V>>>>,
 }
 
-impl<K, V> Node<K, V> {
-    fn new(key: K, value: V) -> Self {
-        Node {
-            key,
-            value,
-            prev: None,
-            next: None,
-        }
-    }
-}
-
-/// An LRU (Least Recently Used) cache.
+/// An LRU (Least Recently Used) cache with a fixed capacity.
 pub struct LRUCache<K, V>
 where
     K: std::hash::Hash + Eq + Clone,
     V: Clone,
 {
+    capacity: usize,
+    map: HashMap<K, Rc<RefCell<Node<K, V>>>>,
+    head: Option<Rc<RefCell<Node<K, V>>>>, // Most recently used
+    tail: Option<Rc<RefCell<Node<K

@@ -796,3 +796,38 @@ Left in phase 5:
 - **The per-layer golden bound (5e-3) is not reachable** without replicating MLX's fp32 reduction order in the matmul and
   rms_norm; do not spend more time on it. Judge phase-1 regressions by the greedy ids and by the per-layer curve shape
   (layer 0 ≈ 5e-4, layer 63 ≈ 3–4e-2).
+
+## GGUF loading (2026-11-30)
+
+`bozenai convert <file.gguf>` / `--model <file.gguf>`: a llama.cpp GGUF of `qwen35` (Qwen3.8-27B) or `qwen4exp`
+(Qwen3.8-Flash-Next) is converted ONCE into a native MLX-format directory in `~/.cache/bozenai/gguf/<name>-<hash>`
+(config.json written last = complete marker), then every existing code path runs unchanged.
+- `crates/weights/src/gguf.rs` (container, split sets, refuses fork-only types 40-43/63-66 and prism.hadamard),
+  `gguf_dequant.rs` (24 GGML types; bit-identical to gguf-py's reference: `cargo test -p weights`, golden data from
+  `oracle/gguf_dequant_ref.py`), `gguf_grids.rs` (ggml tables, MIT), `mlx_quant.rs` (encoder), `st_write.rs`.
+- Encoder: per group the best (squared error, bf16-rounded scale/bias) of MLX's rule, min/max both directions, and a
+  detected grid (step from the span / whole steps, tolerance 0.3 step, least-squares refit, bias at either edge with
+  the detected step count). The grid candidate makes re-encoding an already-quantized model near-lossless.
+- Per-arch mapping `arch/qwen35/gguf.rs`, `arch/qwen4_exp/gguf.rs` invert llama.cpp's converter: renames, un-merging
+  (attn_qkv_gate, ssm_beta_alpha, hc_*_down_inject, ffn_gate_up_exps, indexer q/k, MTP eh_proj by columns), V-head
+  un-reorder, A_log = ln(-ssm_a), conv1d layout. Norms: 27B checkpoint stores (1+w) like GGUF -> unchanged; Flash kernels
+  add 1 themselves -> GGUF norms - 1 (except linear_attn.norm, unshifted everywhere). NB: llama.cpp's own
+  `mtp.pre_fc_norm_*` follow the same (1+w) rule (an earlier "fix" assuming otherwise was wrong, reverted).
+- Flash with no MTP head in the checkpoint: `FlashMode::NoMtp` (plain decode with per-request sampling).
+- Verification:
+  - 27B, F16 GGUF made by llama.cpp's converter from our MLX checkpoint (`oracle/mlx_to_hf_qwen35.py` -> HF bf16 ->
+    `convert_hf_to_gguf.py`): `gguf-diff` worst quantized rel_rms 8.7e-4, norms/conv/A_log/dt_bias exact; goldens 4/4
+    PASS (48/48, 34/34, 33/33, 48/48 identical), verify-diff 4/4. Conversion 15 s (54.6 GB -> 16 GB).
+  - 27B lossy GGUFs via llama-quantize (from the same 4-bit-derived F16, so two quantizations stacked; reference = our
+    4-bit model): Q8_0 29.0 GB logit rel_rms 0.097, greedy 163/163; Q6_K 22.4 GB 0.374, 132/163; Q5_K_M 19.6 GB 0.443,
+    94/163; Q4_K_M 17.0 GB 0.452, 98/163; IQ4_NL 16.3 GB 0.599, 101/163; Q4_0 15.7 GB 0.611, 106/163; IQ4_XS 15.7 GB
+    0.612, 90/163; Q3_K_M 13.7 GB 0.852, 25/163. Q4_K_M chat output is clean (148.7 tok/s).
+  - Speed of a converted Q8_0: code 144.2 / prose 93.9 tok/s, prefill 1k 2,122 / 16k 1,971 tok/s = native.
+  - Flash Next: 4-layer + MTP subset (`oracle/flash_subset_for_gguf.py`, f16 intermediate; bf16 hides 6/8-bit grids)
+    -> llama.cpp GGUF -> `bozenai convert` -> `gguf-diff` vs the original oQ6e tensors: all 271 tensors match, 206 under
+    1e-3, worst 4.7e-3 (the 8-bit ones: f16 noise vs a 1/255 step); norms exact. No full Flash GGUF tested end to end.
+  - No regressions: cargo test 16/16, native 27B goldens 4/4; Flash `bench/regress` output of the pre-GGUF commit
+    (034a169) and of this build are byte-identical. The stored baselines were stale (Flash calibration + sidecars were
+    rebuilt on 2026-11-30 12:36) and were refreshed.
+- Dev: `bozenai gguf-diff <a_dir> <b_dir> [filter]` (VERBOSE=1 lists every tensor), `BOZEN_GGUF_QBITS=8` (27B: write
+  8-bit to separate GGUF error from re-quantization error).

@@ -10,6 +10,7 @@
 [![Metal](https://img.shields.io/badge/GPU-hand--written%20Metal-0a84ff?logo=apple&logoColor=white)](#how-it-works)
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-M5-555555?logo=apple&logoColor=white)](#requirements)
 [![No MLX / Python / llama.cpp](https://img.shields.io/badge/no%20MLX%20%C2%B7%20no%20Python%20%C2%B7%20no%20llama.cpp-2ea44f)](#built-from-scratch)
+[![GGUF](https://img.shields.io/badge/loads-MLX%20%2B%20GGUF-8a2be2)](#gguf-files)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
 </div>
@@ -68,11 +69,33 @@ Raw outputs, methodology and the chart generator are in [`bench/results/`](bench
 
 | Model | Architecture (`model_type`) | Weights | Context | Status |
 |---|---|---|---|---|
-| **Qwen3.8-Flash-Next** | `qwen4_exp`: 48-layer hybrid MoE (gated-delta-net + sparse attention, 512 experts, hyper-connections, MTP) | MLX affine 6-bit (`oQ6e-mtp`), auto-derived 4-bit sidecars | **up to 1M** (native 256k) | Main target, fastest |
-| **Qwen3.8-27B** | `qwen3_5`: dense, 48 gated-delta-net + 16 full-attention layers, MTP | MLX affine 4-bit, group 64 | 256k | Supported |
+| **Qwen3.8-Flash-Next** | `qwen4_exp`: 48-layer hybrid MoE (gated-delta-net + sparse attention, 512 experts, hyper-connections, MTP) | MLX affine 6-bit (`oQ6e-mtp`) or GGUF; auto-derived 4-bit sidecars | **up to 1M** (native 256k) | Main target, fastest |
+| **Qwen3.8-27B** | `qwen3_5`: dense, 48 gated-delta-net + 16 full-attention layers, MTP | MLX affine 4-bit (g64) or GGUF | 256k | Supported |
 
 The architecture is detected from `config.json`. A checkpoint without a matching kernel set is reported and refused,
 never run incorrectly. Each architecture has its own complete set of Metal kernels, tuned for its shapes.
+
+## GGUF files
+
+BozenAI also runs **llama.cpp GGUF files** of the supported architectures (`qwen35` = Qwen3.8-27B, `qwen4exp` =
+Qwen3.8-Flash-Next), including split sets (`*-00001-of-0000N.gguf`):
+
+```sh
+bozenai chat --model ~/models/Qwen3.8-27B-Q4_K_M.gguf "Hi"     # converts once on first use, then runs natively
+bozenai convert ~/models/Qwen3.8-27B-Q8_0.gguf                  # or convert explicitly
+bozenai models                                                  # lists .gguf files and whether they are converted
+```
+
+- **Every GGML type decodes:** F32/F16/BF16, Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K-Q6_K, IQ1_S/IQ1_M, IQ2_XXS/XS/S,
+  IQ3_XXS/S, IQ4_NL/XS, TQ1_0/TQ2_0 and MXFP4. The decoders are bit-identical to llama.cpp's reference.
+- **Converted once, then native speed.** On first use the file is decoded, llama.cpp's export transforms are inverted,
+  and the weights are re-encoded in the layout BozenAI's kernels run (27B: 4-bit; Flash Next: 6/8-bit). The result is
+  cached in `~/.cache/bozenai/gguf/`. Conversion takes ~15 s for a 27B file, and the converted model runs exactly as
+  fast as the native one.
+- **Quality:** an F16 / Q8_0 GGUF converts to essentially the same model as the native checkpoint (token-identical
+  greedy output on the test prompts). Lower-bit GGUFs (Q4_K_M, IQ4_XS, ...) are re-quantized once more, so expect
+  roughly the quality of the GGUF itself plus one 4-bit re-quantization. For the best result, start from Q8_0 or F16.
+- GGUFs of other architectures are reported as unsupported.
 
 ## Built from scratch
 
@@ -81,8 +104,8 @@ never run incorrectly. Each architecture has its own complete set of Metal kerne
 - **No ML framework, no runtime dependencies.** No MLX, PyTorch, Python, llama.cpp/GGML or C++. The only crates are
   thin system bindings and parsing: `objc2` / `objc2-metal` (Metal API), `libc` and `memmap2` (zero-copy weight
   mapping) and `serde_json` (config files).
-- **Its own everything:** safetensors parser, residency-set memory management, byte-level BPE tokenizer, chat formatting,
-  sampler, prefix cache, HTTP server.
+- **Its own everything:** safetensors and GGUF readers, residency-set memory management, byte-level BPE tokenizer, chat
+  formatting, sampler, prefix cache, HTTP server.
 
 ## Requirements
 

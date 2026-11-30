@@ -233,6 +233,31 @@ pub fn discover() -> Vec<PathBuf> {
     out.sort(); out.dedup(); out
 }
 
+/// GGUF model files (llama.cpp format) up to two levels below each model dir; a split set is listed by its first
+/// part, and tiny files (vocab-only test files) are skipped.
+pub fn discover_gguf() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for root in get().model_dirs() {
+        let mut stack = vec![(root, 0)];
+        while let Some((d, depth)) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() { if depth < 2 { stack.push((p, depth + 1)); } continue; }
+                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                if !name.ends_with(".gguf") { continue; }
+                if name.contains("-of-") && !name.contains("-00001-of-") { continue; }
+                if e.metadata().map(|m| m.len() < 100 << 20).unwrap_or(true) { continue; }
+                out.push(p);
+            }
+        }
+    }
+    out.sort(); out
+}
+
+/// A `.gguf` given as the model: convert it once (cached) and use the converted directory.
+fn gguf_model(p: &Path) -> Result<PathBuf, String> { crate::gguf_convert::ensure_converted(p) }
+
 /// Resolve `--model` (path or name), else the configured `model`, else the only supported model found.
 pub fn resolve_model(a: &[String]) -> Result<PathBuf, String> {
     let given = a.iter().position(|x| x == "--model").and_then(|i| a.get(i + 1).cloned()).or_else(|| get().values.get("model").cloned());
@@ -250,13 +275,21 @@ pub fn resolve_model(a: &[String]) -> Result<PathBuf, String> {
     };
     let p = expand(&name);
     if p.join("config.json").is_file() { return Ok(p); }
+    if p.is_file() && p.extension().is_some_and(|x| x == "gguf") { return gguf_model(&p); }
     let lower = name.to_lowercase();
     let exact: Vec<&PathBuf> = found.iter().filter(|d| d.file_name().is_some_and(|f| f.to_string_lossy().to_lowercase() == lower)).collect();
     if let [one] = exact.as_slice() { return Ok((*one).clone()); }
     let sub: Vec<&PathBuf> = found.iter().filter(|d| d.to_string_lossy().to_lowercase().contains(&lower)).collect();
     match sub.as_slice() {
         [one] => Ok((*one).clone()),
-        [] => Err(format!("model `{name}` not found (not a directory with config.json, and no match under {:?}); see `bozenai models`", get().model_dirs())),
+        [] => {
+            let gg: Vec<PathBuf> = discover_gguf().into_iter().filter(|g| g.file_name().is_some_and(|f| f.to_string_lossy().to_lowercase().contains(&lower))).collect();
+            match gg.as_slice() {
+                [one] => gguf_model(one),
+                [] => Err(format!("model `{name}` not found (not a directory with config.json or a .gguf file, and no match under {:?}); see `bozenai models`", get().model_dirs())),
+                many => Err(format!("model `{name}` is ambiguous:\n{}", many.iter().map(|p| format!("  {}", p.display())).collect::<Vec<_>>().join("\n"))),
+            }
+        }
         many => Err(format!("model `{name}` is ambiguous:\n{}", many.iter().map(|p| format!("  {}", p.display())).collect::<Vec<_>>().join("\n"))),
     }
 }
@@ -275,6 +308,20 @@ pub fn cmd_models() -> Result<(), String> {
         println!("{mark}{:<50} {:>6.0}GB  {:<12} {}", d.file_name().unwrap().to_string_lossy(), dir_size(d) as f64 / 1e9, mt, a.label());
     }
     if default.is_some() { println!("\n* default model (used when --model is not given)"); }
+    let gg = discover_gguf();
+    if !gg.is_empty() {
+        println!("\nGGUF files (converted to the native format on first use, cached in ~/.cache/bozenai/gguf):");
+        for p in &gg {
+            let (arch, ty, size) = match weights::gguf::Gguf::open(p) {
+                Ok(g) => (g.arch().unwrap_or("?").to_string(), g.main_type().to_string(), g.data_bytes()),
+                Err(e) => (format!("unreadable: {}", e.chars().take(60).collect::<String>()), String::new(), 0),
+            };
+            let ok = matches!(arch.as_str(), "qwen35" | "qwen4exp");
+            let conv = crate::gguf_convert::cache_dir_for(p).map(|d| crate::gguf_convert::is_converted(&d)).unwrap_or(false);
+            let status = if !ok { "unsupported" } else if conv { "supported, converted" } else { "supported, not converted yet" };
+            println!("  {:<50} {:>6.0}GB  {:<12} {}", p.file_name().unwrap().to_string_lossy(), size as f64 / 1e9, format!("{arch} {ty}"), status);
+        }
+    }
     Ok(())
 }
 

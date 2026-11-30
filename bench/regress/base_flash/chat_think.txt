@@ -1,4 +1,1 @@
-We need answer simple arithmetic. Compute 17*23 = 17*20 +17*3=340+51=391. Final concise.
-</think>
-
 17 × 23 = 391

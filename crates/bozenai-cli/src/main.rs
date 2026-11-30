@@ -1,5 +1,6 @@
 mod arch;
 mod engine;
+mod gguf_convert;
 mod reasoning;
 use arch::qwen35;
 use arch::qwen4_exp::decode::{set_sampling, spec_generate};
@@ -4025,7 +4026,7 @@ fn bench_remote(a: &[String], url: &str, so: (f32, f32, usize, u64), reps: usize
     Ok(())
 }
 
-const DEV_COMMANDS: &[&str] = &["dev", "inspect", "qmv-test", "hc-test", "moe-test", "bench-gemm", "bench-qgemm", "bench-moe", "gdn-test", "bench-gdn", "profile-gdn", "attn-test", "bench-attn", "bench-dispatch", "model-test", "layer-test", "tok-test", "tok-dump", "generate-dev", "profile-model", "moe-prefill-test", "hc-fused-test", "bench-moe-t", "bench-moe-prefill", "bench-moe-stages", "bench-hc-stages", "idx-test", "decode-bench", "mtp-accept", "spec-test", "verify-test", "row-diag", "prefill-test", "det-test", "pf-det", "chat-test", "bench-overlap", "bench-i8", "bench-dense-a8", "chunk-test", "bench-layout-i8", "bench-layout-in", "bench-qmv-mt", "bench-hc-prefill", "ppl", "bench-layout", "bench-moe-a8", "bench-bw", "bench-qmv", "q35-test", "q35-probe", "q35-recur", "q35-bench-qmv", "q35-bench-qverify", "qverify-unit", "qverify-probe", "attn-row-test", "verify-diff", "q35-profile", "q35-bench-attn", "q35-gqa-test", "q35-bench-a8", "q35-mtp-tf"];
+const DEV_COMMANDS: &[&str] = &["dev", "inspect", "qmv-test", "hc-test", "moe-test", "bench-gemm", "bench-qgemm", "bench-moe", "gdn-test", "bench-gdn", "profile-gdn", "attn-test", "bench-attn", "bench-dispatch", "model-test", "layer-test", "tok-test", "tok-dump", "generate-dev", "profile-model", "moe-prefill-test", "hc-fused-test", "bench-moe-t", "bench-moe-prefill", "bench-moe-stages", "bench-hc-stages", "idx-test", "decode-bench", "mtp-accept", "spec-test", "verify-test", "row-diag", "prefill-test", "det-test", "pf-det", "chat-test", "bench-overlap", "bench-i8", "bench-dense-a8", "chunk-test", "bench-layout-i8", "bench-layout-in", "bench-qmv-mt", "bench-hc-prefill", "ppl", "bench-layout", "bench-moe-a8", "bench-bw", "bench-qmv", "q35-test", "q35-probe", "q35-recur", "q35-bench-qmv", "q35-bench-qverify", "qverify-unit", "qverify-probe", "attn-row-test", "verify-diff", "q35-profile", "q35-bench-attn", "q35-gqa-test", "q35-bench-a8", "q35-mtp-tf", "gguf-diff"];
 
 const HELP: &str = "bozenai - fast local LLM inference on Apple Silicon (Metal)
 
@@ -4036,7 +4037,8 @@ modes:
                             (--url http://host:port measures another OpenAI-compatible server the same way)
 
 common options (all optional; defaults come from the config file):
-  --model <name|path>   a model from `bozenai models` (a unique part of its name is enough) or a directory
+  --model <name|path>   a model from `bozenai models` (a unique part of its name is enough), a directory, or a
+                        llama.cpp .gguf file (converted to the native format on first use, cached)
   --ctx N  --max-tokens N
   --temp T  --top-p P  --top-k K  --seed S    sampling (temperature 0 = greedy)
   --think / --no-think  reasoning mode
@@ -4044,7 +4046,8 @@ common options (all optional; defaults come from the config file):
 
 housekeeping:
   bozenai calib         re-run the activation calibration (done automatically on the first use of chat / serve / benchmark)
-  bozenai models        list installed models (* = default)
+  bozenai models        list installed models (* = default) and .gguf files
+  bozenai convert F.gguf convert a GGUF to the native format now (otherwise done on first use)
   bozenai config        show settings;  `bozenai config init` writes ~/.config/bozenai/config.toml
   bozenai help <mode>   all options of a mode";
 
@@ -4066,7 +4069,12 @@ bozenai benchmark --url http://HOST:PORT [--model NAME] [--api-key KEY]   (same 
   2. long context: prefill tok/s and decode tok/s at each context length (--ctx \"\" skips it).
   Config section: [benchmark].",
         "calib" => "bozenai calib [--model M] [--tokens 65536] [--out FILE] [--dirs DIRS]\n  Activation statistics (a few minutes) for the activation-weighted 4-bit expert and dense sidecars (~70 GB in\n  ~/.cache/bozenai, a few minutes, once). Normally automatic on the first start of chat / serve / benchmark; this\n  command forces a re-run. `--dirs` selects the calibration text (default: the repository sources + oMLX corpora).",
-        "models" => "bozenai models\n  Lists model directories under `model_dirs` (config) with size, type and support status.",
+        "models" => "bozenai models\n  Lists model directories under `model_dirs` (config) with size, type and support status, and the .gguf files\n  found there (architecture, main quant type, whether they are converted yet).",
+        "convert" => "bozenai convert <model.gguf> [--out DIR]
+  Converts a llama.cpp GGUF of a supported architecture (qwen35 = Qwen3.8-27B, qwen4exp = Qwen3.8-Flash-Next) into
+  BozenAI's native format: every GGML type decodes (F32/F16/BF16, Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K..Q6_K, IQ1_S..IQ4_XS,
+  TQ1_0/TQ2_0, MXFP4), and the weights are re-encoded in the layout the kernels run (27B: 4-bit; Flash Next: 6/8-bit).
+  Default output: ~/.cache/bozenai/gguf/<name>-<hash>. `--model file.gguf` does this automatically on first use.",
         "config" => "bozenai config [show | init [--force] | path]
   show: effective settings (and which differ from the defaults); init: write the documented default config file.",
         _ => return None,
@@ -4092,6 +4100,14 @@ fn run() -> Result<(), String> {
         }
         Some("--version" | "-V" | "version") => { println!("bozenai {}", env!("CARGO_PKG_VERSION")); return Ok(()); }
         Some("models") => return config::cmd_models(),
+        Some("convert") => {
+            let usage = "usage: bozenai convert <model.gguf> [--out DIR]";
+            let src: PathBuf = a.get(2).ok_or(usage)?.into();
+            let out = match arg_val(&a, "--out") { Some(o) => PathBuf::from(o), None => gguf_convert::cache_dir_for(&src)? };
+            gguf_convert::convert(&src, &out)?;
+            println!("converted: {}\nrun it with: bozenai chat --model {}", out.display(), out.display());
+            return Ok(());
+        }
         Some("config") => return config::cmd_config(&a),
         Some(c) if a.iter().any(|x| x == "--help" || x == "-h") => { if let Some(h) = help_for(c) { println!("{h}"); return Ok(()); } }
         _ => {}
@@ -4153,6 +4169,7 @@ fn run() -> Result<(), String> {
         Some("bench-moe-a8") => bench_moe_a8(arg(2, "bozenai bench-moe-a8 <model_dir>")?.into()),
         Some("bench-bw") => bench_bw(a.get(2).map(|s| s.into())),
         Some("bench-qmv") => bench_qmv(arg(2, "bozenai bench-qmv <model_dir>")?.into()),
+        Some("gguf-diff") => gguf_diff(arg(2, "bozenai gguf-diff <a_dir> <b_dir> [filter]")?.into(), arg(3, "bozenai gguf-diff <a_dir> <b_dir> [filter]")?.into(), a.get(4).cloned()),
         Some("q35-recur") => q35_recur(arg(2, "bozenai q35-recur <model> <probe_dir>")?.into(), arg(3, "bozenai q35-recur <model> <probe_dir>")?.into()),
         Some("q35-probe") => q35_probe(arg(2, "bozenai q35-probe <model> <probe_dir> <out_dir> <layer>")?.into(), arg(3, "bozenai q35-probe <model> <probe_dir> <out_dir> <layer>")?.into(), arg(4, "bozenai q35-probe <model> <probe_dir> <out_dir> <layer>")?.into(), a.get(5).and_then(|v| v.parse().ok()).unwrap_or(0)),
         Some("q35-profile") => q35_profile(arg(2, "bozenai q35-profile <model> [steps]")?.into(), a.get(3).and_then(|v| v.parse().ok()).unwrap_or(4)),
@@ -4424,6 +4441,59 @@ fn q35_bench_attn() -> Result<(), String> {
             }
         }
     }
+    Ok(())
+}
+
+/// `gguf-diff <a_dir> <b_dir> [filter]`: compare two checkpoint directories tensor by tensor (e.g. a GGUF conversion
+/// against the original MLX model): names / shapes, rel_rms of the dequantized values, and for quantized tensors the
+/// share of changed codes. Tensors missing on either side are listed.
+fn gguf_diff(a: PathBuf, b: PathBuf, filter: Option<String>) -> Result<(), String> {
+    let (ca, cb) = (weights::Checkpoint::open(&a)?, weights::Checkpoint::open(&b)?);
+    let (qa, qb) = (Qcfg::load(&a)?, Qcfg::load(&b)?);
+    let f = |h: u16| f32::from_bits((h as u32) << 16);
+    let vals = |ck: &weights::Checkpoint, q: &Qcfg, name: &str| -> Option<(Vec<f32>, Option<Vec<u8>>)> {
+        let t = ck.tensors.get(name)?;
+        let raw = ck.bytes(t);
+        match t.dtype {
+            // (I32: packed codes written by tools without a uint32 dtype, e.g. torch)
+            weights::DType::U32 | weights::DType::I32 if name.ends_with(".weight") && ck.tensors.contains_key(&format!("{}.scales", name.strip_suffix(".weight")?)) => {
+                let prefix = name.strip_suffix(".weight")?;
+                let (bits, gs) = q.get(prefix);
+                let (s, bi) = (ck.tensors.get(&format!("{prefix}.scales"))?, ck.tensors.get(&format!("{prefix}.biases"))?);
+                let sv: Vec<u16> = ck.bytes(s).chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                let bv: Vec<u16> = ck.bytes(bi).chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                let k = *s.shape.last()? * gs as usize;
+                let rows = raw.len() * 8 / bits as usize / k;
+                let qz = weights::mlx_quant::Quantized { w: raw.to_vec(), scales: sv, biases: bv };
+                Some((weights::mlx_quant::dequantize(&qz, rows, k, bits, gs as usize), Some(raw.to_vec())))
+            }
+            weights::DType::BF16 => Some((raw.chunks_exact(2).map(|c| f(u16::from_le_bytes([c[0], c[1]]))).collect(), None)),
+            weights::DType::F32 => Some((raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(), None)),
+            _ => None,
+        }
+    };
+    let names: Vec<&String> = ca.tensors.keys().filter(|n| !n.ends_with(".scales") && !n.ends_with(".biases"))
+        .filter(|n| filter.as_ref().is_none_or(|f| n.contains(f.as_str()))).collect();
+    let (mut worst, mut n_ok, mut missing) = (0f64, 0usize, Vec::new());
+    for n in &names {
+        let (Some((va, ra)), Some((vb, rb))) = (vals(&ca, &qa, n), vals(&cb, &qb, n)) else {
+            if !cb.tensors.contains_key(n.as_str()) { missing.push(n.to_string()); }
+            continue;
+        };
+        if va.len() != vb.len() { println!("SHAPE {n}: {} vs {} values", va.len(), vb.len()); continue; }
+        let (mut num, mut den) = (0f64, 0f64);
+        for (x, y) in va.iter().zip(&vb) { num += ((x - y) as f64).powi(2); den += (*x as f64).powi(2); }
+        let rel = (num / den.max(1e-30)).sqrt();
+        let codes = match (ra, rb) { (Some(x), Some(y)) if x.len() == y.len() => Some(x.iter().zip(&y).filter(|(p, q)| p != q).count() as f64 / x.len() as f64), _ => None };
+        worst = worst.max(rel);
+        if rel > 2e-2 || std::env::var("VERBOSE").is_ok() {
+            println!("{} {n}: rel_rms {rel:.2e}{}", if rel > 2e-2 { "BAD " } else { "    " }, codes.map(|c| format!(", {:.2}% code bytes differ", 100.0 * c)).unwrap_or_default());
+        } else { n_ok += 1; }
+    }
+    let extra: Vec<&String> = cb.tensors.keys().filter(|n| !ca.tensors.contains_key(n.as_str())).filter(|n| filter.as_ref().is_none_or(|f| n.contains(f.as_str()))).collect();
+    println!("{} tensors compared, {n_ok} within 2e-2 rel_rms, worst {worst:.2e}", names.len());
+    if !missing.is_empty() { println!("missing in {}: {} (e.g. {:?})", b.display(), missing.len(), &missing[..missing.len().min(8)]); }
+    if !extra.is_empty() { println!("only in {}: {} (e.g. {:?})", b.display(), extra.len(), &extra[..extra.len().min(8)]); }
     Ok(())
 }
 

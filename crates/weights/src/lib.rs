@@ -1,4 +1,10 @@
 //! Own safetensors parser + mmap loader. Shards are mapped, never copied.
+//! Also: a GGUF reader with GGML dequantizers, an MLX affine encoder and a safetensors writer (GGUF conversion).
+pub mod gguf;
+pub mod gguf_dequant;
+mod gguf_grids;
+pub mod mlx_quant;
+pub mod st_write;
 use memmap2::{MmapMut, MmapOptions};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
