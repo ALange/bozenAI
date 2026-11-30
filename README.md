@@ -1,0 +1,251 @@
+<div align="center">
+
+# BozenAI
+
+### Local LLM inference for Apple Silicon, written from scratch in Rust and Metal
+
+**Faster than MLX-based engines on the same Mac, the same weights and the same prompts.**
+
+[![Rust](https://img.shields.io/badge/100%25-Rust-b7410e?logo=rust&logoColor=white)](#built-from-scratch)
+[![Metal](https://img.shields.io/badge/GPU-hand--written%20Metal-0a84ff?logo=apple&logoColor=white)](#how-it-works)
+[![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-M5-555555?logo=apple&logoColor=white)](#requirements)
+[![No MLX / Python / llama.cpp](https://img.shields.io/badge/no%20MLX%20%C2%B7%20no%20Python%20%C2%B7%20no%20llama.cpp-2ea44f)](#built-from-scratch)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+
+</div>
+
+---
+
+BozenAI is a complete LLM inference engine in a single Rust binary: its own safetensors loader, GPU runtime,
+quantized Metal kernels for the M5 tensor units, speculative decoding, tokenizer, chat templates, prefix cache and an
+OpenAI-compatible server. There is **no ML framework underneath**. No MLX, no PyTorch, no Python runtime, no
+llama.cpp/GGML, and no C or C++ code.
+
+<table>
+<tr>
+<td align="center"><b>Qwen3.8-Flash-Next</b><br>decode at 256k context<br><h2>2.1x</h2>faster than oMLX</td>
+<td align="center"><b>Qwen3.8-Flash-Next</b><br>prefill<br><h2>+6 to +69%</h2>at every length, 1k-256k</td>
+<td align="center"><b>Qwen3.8-27B</b><br>time to first token<br><h2>2.1x</h2>faster (67 vs 143 ms)</td>
+<td align="center"><b>Context</b><br>tested up to<br><h2>1M</h2>tokens (Flash Next)</td>
+</tr>
+</table>
+
+## Benchmarks: BozenAI vs oMLX
+
+Same-day head-to-head on an **Apple M5 Ultra (256 GB)**. Both engines ran the same model files, the same prompts and
+the same client (`bozenai benchmark`, which can also benchmark any OpenAI-compatible server). Sampling was temperature
+1.0, top-p 0.95, top-k 20, with thinking off and MTP speculative decoding on in both. oMLX was served alone on a
+private port with nothing else using it. The shaded columns are the contexts where BozenAI is faster.
+
+### Qwen3.8-Flash-Next (MoE, oQ6e + MTP): faster at every point
+
+![BozenAI vs oMLX on Qwen3.8-Flash-Next](docs/bench-qwen38-flash-next.png)
+
+| | oMLX | **BozenAI** | |
+|---|---|---|---|
+| generation, code | 185.3 tok/s | **200.4 tok/s** | +8% |
+| generation, prose | 141.2 tok/s | **162.1 tok/s** | +15% |
+| time to first token | 152 ms | **118 ms** | -22% |
+| prefill 16k / 64k / 128k / 256k (code) | 5,076 / 4,970 / 4,869 / 4,597 | **5,407 / 5,511 / 5,457 / 5,294** | +7 to +15% |
+| decode at 128k / 256k (code) | 92.8 / 81.3 | **172.9 / 169.5** | **1.9x / 2.1x** |
+
+BozenAI's decode speed barely drops with context (175 tok/s at 1k, 170 at 256k). It also serves contexts beyond
+oMLX's 262,144-token limit: 512k by default, tested to 1,048,576 tokens.
+
+### Qwen3.8-27B (dense, 4-bit + MTP)
+
+![BozenAI vs oMLX on Qwen3.8-27B](docs/bench-qwen38-27b.png)
+
+BozenAI leads on generation speed (+11% code, +7% prose), time to first token (2.1x), short-prompt prefill (+16 to
++30% at 1k) and decode at almost every context length (+7 to +16%). oMLX is still up to 7% faster at prefilling long
+prompts (from 64k on code, from 16k on prose). Our attention kernel is faster than MLX's at those lengths, but MLX's quantized matmul has a
+small edge.
+
+Raw outputs, methodology and the chart generator are in [`bench/results/`](bench/results) and
+[`bench/make_h2h_chart.py`](bench/make_h2h_chart.py). Run-to-run variation on long runs is up to ~10% (thermal state).
+
+## Supported models
+
+| Model | Architecture (`model_type`) | Weights | Context | Status |
+|---|---|---|---|---|
+| **Qwen3.8-Flash-Next** | `qwen4_exp`: 48-layer hybrid MoE (gated-delta-net + sparse attention, 512 experts, hyper-connections, MTP) | MLX affine 6-bit (`oQ6e-mtp`), auto-derived 4-bit sidecars | **up to 1M** (native 256k) | Main target, fastest |
+| **Qwen3.8-27B** | `qwen3_5`: dense, 48 gated-delta-net + 16 full-attention layers, MTP | MLX affine 4-bit, group 64 | 256k | Supported |
+
+The architecture is detected from `config.json`. A checkpoint without a matching kernel set is reported and refused,
+never run incorrectly. Each architecture has its own complete set of Metal kernels, tuned for its shapes.
+
+## Built from scratch
+
+- **Pure Rust + Metal Shading Language.** About 11k lines of Rust and 8k lines of hand-written Metal kernels; shaders
+  compile at runtime, so no Xcode is needed.
+- **No ML framework, no runtime dependencies.** No MLX, PyTorch, Python, llama.cpp/GGML or C++. The only crates are
+  thin system bindings and parsing: `objc2` / `objc2-metal` (Metal API), `libc` and `memmap2` (zero-copy weight
+  mapping) and `serde_json` (config files).
+- **Its own everything:** safetensors parser, residency-set memory management, byte-level BPE tokenizer, chat formatting,
+  sampler, prefix cache, HTTP server.
+
+## Requirements
+
+- **Apple Silicon with Metal 4 tensor operations** (M5 family). Developed and tested on an **M5 Ultra with 256 GB** on
+  macOS 26. Other chips are untested.
+- **Rust** stable (edition 2024).
+- **Memory:**
+  - **Qwen3.8-Flash-Next:** ~131 GB wired for weights plus ~25 KB of KV cache per token (about 160 GB for the
+    default 512k context).
+  - **Qwen3.8-27B:** ~17 GB of weights plus ~14 GB of tile-repacked verify weights, plus 64 KB of KV cache per
+    token (about 50 GB at 256k).
+- **Disk** (Flash Next only): about 70 GB for the optimized 4-bit weight sidecars, built once in `~/.cache/bozenai`.
+
+## Quick start
+
+```sh
+git clone https://github.com/ALange/bozenAI.git && cd bozenAI
+cargo install --path crates/bozenai-cli      # installs the `bozenai` binary into ~/.cargo/bin
+
+bozenai models                                # lists the models it found (* = default)
+bozenai chat "Write a haiku about Kraków."    # one answer, then exit
+```
+
+BozenAI finds models in `~/.omlx/models` and `~/.cache/bozenai/models`. Pass `--model /path/to/model` (or a unique part
+of its directory name) to pick one, or set `model` / `model_dirs` in the config file.
+
+On **first start with Flash Next**, BozenAI collects activation statistics and builds activation-weighted 4-bit sidecars
+of the experts and dense weights. This takes a few minutes once, and the results are cached in `~/.cache/bozenai`.
+`--no-calib` skips it and runs the checkpoint's original weights.
+
+## Usage
+
+### Chat
+
+```sh
+bozenai chat                                   # interactive; /reset clears the conversation, /quit exits
+bozenai chat "Explain MoE routing"             # one-shot: answer on stdout, timing on stderr
+bozenai chat --model Qwen3.8-27B "Hi"          # pick a model by part of its name
+cat report.md | bozenai chat --no-think        # prompt from stdin
+```
+
+### OpenAI-compatible server
+
+```sh
+bozenai serve                                  # http://127.0.0.1:8080/v1, 524,288-token context
+bozenai serve --port 8000 --ctx 1048576 --think
+```
+
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": "Write a Rust LRU cache."}],
+  "max_tokens": 512, "stream": true, "temperature": 1.0, "top_p": 0.95, "top_k": 20
+}'
+```
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="unused")
+r = client.chat.completions.create(model="bozenai", messages=[{"role": "user", "content": "Hi"}],
+                                   extra_body={"chat_template_kwargs": {"enable_thinking": False}})
+print(r.choices[0].message.content)
+```
+
+Supported request fields: `messages`, `max_tokens` / `max_completion_tokens`, `stream` (with usage in the final chunk),
+`temperature`, `top_p`, `top_k`, `seed`, `chat_template_kwargs.enable_thinking`. Endpoints: `POST /v1/chat/completions`
+and `GET /v1/models`.
+
+### Benchmark
+
+```sh
+bozenai benchmark                              # code + prose generation, then prefill/decode at long contexts
+bozenai benchmark --ctx 4096,65536,262144 --reps 1
+bozenai benchmark --url http://127.0.0.1:8000 --api-key KEY --model NAME   # same workload against another server
+bench/bench_omlx_isolated.sh <model-dir-name> --reps 1 --ctx 1024,16384,65536   # oMLX alone on a private port
+python3 bench/make_h2h_chart.py bozenai.txt omlx.txt chart.html 2026-11-30 "Model name"   # the charts above
+```
+
+### Configuration
+
+Every option can be given on the command line, as an environment variable, or in `~/.config/bozenai/config.toml`
+(precedence in that order). `bozenai config init` writes a commented file with all defaults, and `bozenai config` shows
+the effective settings. `bozenai help <mode>` lists every option.
+
+```toml
+model = "Qwen3.8-Flash-Next"   # default model: a path, or a unique part of a directory name
+
+[sampling]
+temperature = 1.0    # 0 = greedy
+top_p = 0.95
+top_k = 20
+
+[serve]
+host = "127.0.0.1"
+port = 8080
+ctx = 524288
+thinking = false
+prefix_cache_gb = 24
+```
+
+## How it works
+
+```
+crates/
+  metal-rt/      Metal device, buffers, residency sets (objc2-metal bindings)
+  weights/       safetensors parser; shards are memory-mapped and wrapped as GPU buffers without copying
+  kernels/       Metal kernels per architecture (src/<arch>/msl, compiled at runtime) + Rust launchers
+  bozenai-cli/   models (src/arch/<arch>), speculative decoding, tokenizer, chat templates, prefix cache,
+                 server, config, benchmarks, correctness tools
+```
+
+- **Tensor-unit kernels for M5.** Quantized GEMMs decode 4/6-bit weights straight into tensor-op fragments. Prefill
+  attention keeps scores, softmax and output in registers; on Qwen3.8-27B at 256k it runs 1.2x faster than MLX's
+  SDPA.
+- **Speculative decoding with the model's own MTP head.** Drafts are sampled from the head's distribution and verified
+  with exact rejection sampling, so sampled output follows the model's distribution exactly; greedy output is
+  token-identical to plain decoding. An adaptive depth controller picks the number of drafts per round (up to 4 on
+  27B). The verification loop stays on the GPU, with one host sync per round.
+- **Cheap verification.** On 27B the 2-8-row verify pass uses tile-repacked int4 weights with grouped projections
+  (q+k+v, gate+up with fused SwiGLU); on Flash Next the gated-delta-net state commits are deferred.
+- **Long context.** Sparse top-2048 attention on Flash Next and split-K GQA decode attention on 27B keep decode nearly
+  flat in context length. The MTP head is primed with the whole prompt during prefill, so draft acceptance holds at
+  256k.
+- **Pipelined prefill.** Prefill runs in chunks; the CPU prepares the next chunk while the GPU runs the current one.
+  The gated-delta-net recurrence uses a software-pipelined kernel.
+- **Prefix cache** (Flash Next). Repeated system prompts and chat history are not re-processed (24 GB by default).
+
+**Correctness is tested, not assumed.** Every layer and every end-to-end output is checked against the reference
+implementation (MLX / mlx-vlm, used only as a test oracle). Greedy outputs are token-identical to the reference on the
+golden prompts, and verify rows are bit-checked against plain decoding. `bozenai help dev` lists the test and profiling
+commands.
+
+## Long context (Flash Next)
+
+Qwen3.8-Flash-Next is trained to 262,144 positions; BozenAI runs it to **1,048,576** without RoPE scaling.
+Measured with `bozenai long-eval`:
+
+- **Next-token loss:** with the full history, loss on text at 300k-1M tokens stays *lower* than with only 32k tokens of
+  history, so the extra context keeps helping.
+- **Needle retrieval:** a passphrase is found from 131k, 262k, 393k, 514k and 1.03M tokens back.
+- **Prefill:** a 1M-token prompt prefills in about 4 minutes.
+
+Details: [`bench/results/2026-11-28-long-reasoning.md`](bench/results/2026-11-28-long-reasoning.md).
+
+## Limitations
+
+- Two model families so far: Qwen3.8-Flash-Next and Qwen3.8-27B.
+- One request at a time (no continuous batching yet).
+- Text only (vision towers in the checkpoints are ignored).
+- Tested on one machine (M5 Ultra, 256 GB).
+
+## License
+
+Copyright 2026 **Adam Lange**. Licensed under the [Apache License 2.0](LICENSE).
+
+You are welcome to use, fork and improve BozenAI, including commercially. Under the license, forks and redistributions
+must keep the [`NOTICE`](NOTICE) file (which credits BozenAI and links to this repository) and the copyright notices,
+and must mark the files they changed.
+
+## Acknowledgements
+
+- [oMLX](https://github.com/jundot/omlx) (Apache-2.0) was the performance reference. Several kernel designs follow it:
+  sparse tensor-unit attention, the pipelined gated-delta-net recurrence and the packed int4 verify GEMM.
+- [MLX](https://github.com/ml-explore/mlx) (MIT) was the numerical reference for testing, and some GEMM and attention
+  kernels follow its designs.
+
+Details are in [NOTICE](NOTICE).

@@ -1,0 +1,16 @@
+benchmark of http://127.0.0.1:8100 (model Qwen3.8-27B-Uncensored-MLX) | temperature 1, top_p 0.95, top_k 20 | thinking off | 2 x (6 code + 4 prose) prompts, up to 400 tokens each
+
+generation:
+  code   decode mean  127.3 tok/s  median  126.4  (min 105.0, max 139.3, n=12)   time to first token 141 ms
+  prose  decode mean   88.5 tok/s  median   91.1  (min 76.0, max 97.7, n=8)   time to first token 139 ms
+
+long context (code: oMLX code_mixed corpus, prose: novel_en; prompt of N tokens, then 200 generated tokens; prefill = time to first token):
+  kind  context |              prefill |                 decode
+  code     1024 |     671 ms   1526 tok/s |   106.3 tok/s (200 tok)
+  code    16384 |    8552 ms   1916 tok/s |    77.5 tok/s (200 tok)
+  code    65536 |   42259 ms   1551 tok/s |    77.4 tok/s (200 tok)
+  code   262144 |  301804 ms    869 tok/s |    40.9 tok/s (200 tok)
+ prose     1024 |     656 ms   1561 tok/s |    76.7 tok/s (200 tok)
+ prose    16384 |    8638 ms   1897 tok/s |    72.1 tok/s (200 tok)
+ prose    65536 |   42386 ms   1546 tok/s |    65.4 tok/s (200 tok)
+ prose   262144 |  302323 ms    867 tok/s |    33.5 tok/s (200 tok)

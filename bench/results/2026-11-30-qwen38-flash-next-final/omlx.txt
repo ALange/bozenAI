@@ -1,0 +1,30 @@
+== stopping the shared oMLX server and the oMLX app (so nothing else can use it or trigger a model load)
+== serving only Qwen3.8-Flash-Next-Uncensored-oQ6e-mtp on 127.0.0.1:8100
+== models on port 8100: 
+== Qwen3.8-Flash-Next-Uncensored-oQ6e-mtp is hidden in oMLX's model list but is the only model discovered
+== loading + warming up
+2026-11-30 12:58:20,197 - omlx.engine_pool - INFO - Loaded model: Qwen3.8-Flash-Next-Uncensored-oQ6e-mtp (actual: 140.63GB, local estimate: 147.12GB, full model: 147.12GB, total: 147.12GB)
+== benchmark
+benchmark of http://127.0.0.1:8100 (model Qwen3.8-Flash-Next-Uncensored-oQ6e-mtp) | temperature 1, top_p 0.95, top_k 20 | thinking off | 1 x (6 code + 4 prose) prompts, up to 400 tokens each
+
+generation:
+  code   decode mean  185.3 tok/s  median  191.0  (min 156.2, max 198.6, n=6)   time to first token 152 ms
+  prose  decode mean  141.2 tok/s  median  140.0  (min 137.7, max 147.1, n=4)   time to first token 150 ms
+
+long context (code: oMLX code_mixed corpus, prose: novel_en; prompt of N tokens, then 200 generated tokens; prefill = time to first token):
+  kind  context |              prefill |                 decode
+  code     1024 |     415 ms   2467 tok/s |   175.4 tok/s (200 tok)
+  code    16384 |    3227 ms   5076 tok/s |   138.2 tok/s (200 tok)
+  code    65536 |   13187 ms   4970 tok/s |   115.9 tok/s (200 tok)
+  code   131072 |   26921 ms   4869 tok/s |    92.8 tok/s (200 tok)
+  code   261120 |   56797 ms   4597 tok/s |    81.3 tok/s (200 tok)
+ prose     1024 |     391 ms   2619 tok/s |   123.7 tok/s (200 tok)
+ prose    16384 |    3196 ms   5127 tok/s |   109.5 tok/s (200 tok)
+ prose    65536 |   13504 ms   4853 tok/s |   102.6 tok/s (200 tok)
+ prose   131072 |   28323 ms   4628 tok/s |    83.6 tok/s (200 tok)
+ prose   261120 |   61379 ms   4254 tok/s |    63.0 tok/s (200 tok)
+expected_requests~=35
+served_requests=27
+batched_events=0
+== model-load log lines: 2 (2 = one load of the only model served)
+== results in bench/results/2026-11-30_1258-isolated-Qwen3.8-Flash-Next-Uncensored-oQ6e-mtp

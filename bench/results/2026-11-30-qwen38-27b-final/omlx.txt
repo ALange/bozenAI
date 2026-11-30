@@ -1,0 +1,30 @@
+== stopping the shared oMLX server and the oMLX app (so nothing else can use it or trigger a model load)
+== serving only Qwen3.8-27B-Uncensored-MLX on 127.0.0.1:8100
+== models on port 8100: Qwen3.8-27B-Uncensored-MLX
+== loading + warming up
+2026-11-30 12:11:58,015 - omlx.utils.model_loading - INFO - Speculative backend selected for /private/tmp/omlx-bench.B60eYQ/models/Qwen3.8-27B-Uncensored-MLX: Lightning MTP (model_type=qwen3_5, active)
+2026-11-30 12:12:01,282 - omlx.engine_pool - INFO - Loaded model: Qwen3.8-27B-Uncensored-MLX (actual: 17.09GB, local estimate: 16.53GB, full model: 16.53GB, total: 16.53GB)
+== benchmark
+benchmark of http://127.0.0.1:8100 (model Qwen3.8-27B-Uncensored-MLX) | temperature 1, top_p 0.95, top_k 20 | thinking off | 1 x (6 code + 4 prose) prompts, up to 400 tokens each
+
+generation:
+  code   decode mean  129.0 tok/s  median  128.0  (min 119.6, max 140.8, n=6)   time to first token 143 ms
+  prose  decode mean   88.5 tok/s  median   89.9  (min 75.5, max 98.6, n=4)   time to first token 139 ms
+
+long context (code: oMLX code_mixed corpus, prose: novel_en; prompt of N tokens, then 200 generated tokens; prefill = time to first token):
+  kind  context |              prefill |                 decode
+  code     1024 |     671 ms   1527 tok/s |    99.6 tok/s (200 tok)
+  code    16384 |    8555 ms   1915 tok/s |    89.3 tok/s (200 tok)
+  code    65536 |   42159 ms   1554 tok/s |    77.2 tok/s (200 tok)
+  code   131072 |  107774 ms   1216 tok/s |    57.9 tok/s (200 tok)
+  code   262144 |  315472 ms    831 tok/s |    43.8 tok/s (200 tok)
+ prose     1024 |     666 ms   1538 tok/s |    79.0 tok/s (200 tok)
+ prose    16383 |    9211 ms   1779 tok/s |    66.9 tok/s (200 tok)
+ prose    65535 |   44479 ms   1473 tok/s |    61.8 tok/s (200 tok)
+ prose   131072 |  112242 ms   1168 tok/s |    76.3 tok/s (200 tok)
+ prose   262144 |  320371 ms    818 tok/s |    38.0 tok/s (200 tok)
+expected_requests~=35
+served_requests=27
+batched_events=0
+== model-load log lines: 2 (2 = one load of the only model served)
+== results in bench/results/2026-11-30_1212-isolated-Qwen3.8-27B-Uncensored-MLX

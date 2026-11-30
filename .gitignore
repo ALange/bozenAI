@@ -1,0 +1,12 @@
+# build output
+target/
+# generated reference data (re-create with the oracle/*.py scripts; tens to hundreds of MB)
+oracle/golden/
+oracle/out/
+oracle/run.log
+__pycache__/
+# per-run benchmark output directories from bench/compare_omlx.sh (curated results stay tracked)
+bench/results/20*_*/
+.DS_Store
+# local agent settings
+.claude/

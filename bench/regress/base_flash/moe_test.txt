@@ -1,0 +1,20 @@
+  OK  logits   n=512     max|d|=0.0000 (max|ref|=7.44) rel_rms=6.86e-8
+  OK  experts: 1 / 1 tokens identical expert sets (rest assumed boundary ties; verify with oracle/ tooling)
+  OK  scores   n=10      max|d|=0.0000 (max|ref|=0.42) rel_rms=0.00e0
+  OK  sgate    n=1       max|d|=0.0000 (max|ref|=0.13) rel_rms=0.00e0
+  OK  out      n=2560    max|d|=0.0020 (max|ref|=0.36) rel_rms=6.30e-3
+  OK  logits   n=3072    max|d|=0.0000 (max|ref|=8.19) rel_rms=0.00e0
+  OK  experts: 6 / 6 tokens identical expert sets (rest assumed boundary ties; verify with oracle/ tooling)
+  OK  scores   n=60      max|d|=0.0039 (max|ref|=0.41) rel_rms=4.85e-3
+  OK  sgate    n=6       max|d|=0.0000 (max|ref|=0.65) rel_rms=0.00e0
+  OK  out      n=15360   max|d|=0.0117 (max|ref|=1.31) rel_rms=7.74e-3
+  OK  logits   n=512     max|d|=0.0000 (max|ref|=3.14) rel_rms=0.00e0
+  OK  experts: 1 / 1 tokens identical expert sets (rest assumed boundary ties; verify with oracle/ tooling)
+  OK  scores   n=10      max|d|=0.0000 (max|ref|=0.15) rel_rms=0.00e0
+  OK  sgate    n=1       max|d|=0.0000 (max|ref|=0.14) rel_rms=0.00e0
+  OK  out      n=2560    max|d|=0.0020 (max|ref|=0.34) rel_rms=8.40e-3
+  OK  logits   n=3072    max|d|=0.0000 (max|ref|=4.22) rel_rms=0.00e0
+  OK  experts: 6 / 6 tokens identical expert sets (rest assumed boundary ties; verify with oracle/ tooling)
+  OK  scores   n=60      max|d|=0.0010 (max|ref|=0.28) rel_rms=1.57e-3
+  OK  sgate    n=6       max|d|=0.0000 (max|ref|=0.51) rel_rms=0.00e0
+  OK  out      n=15360   max|d|=0.0020 (max|ref|=0.49) rel_rms=6.56e-3

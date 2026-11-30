@@ -1,0 +1,98 @@
+[calibrating Qwen3.8-Flash-Next-Uncensored-oQ6e-mtp: activation statistics for the 4-bit weights (one time, a few minutes; --no-calib skips it)]
+store opened in 4.32s (aux arena 8.13 GB)
+residency set: 29 buffers, 158.6 GB wired in 23.3s
+[calibration: 65536 tokens from 63 files]
+[calibration chunk 1 (4096 tokens) done, 3s]
+[calibration chunk 2 (4096 tokens) done, 6s]
+[calibration chunk 3 (4096 tokens) done, 9s]
+[calibration chunk 4 (4096 tokens) done, 11s]
+[calibration chunk 5 (4096 tokens) done, 14s]
+[calibration chunk 6 (4096 tokens) done, 17s]
+[calibration chunk 7 (4096 tokens) done, 20s]
+[calibration chunk 8 (4096 tokens) done, 22s]
+[calibration chunk 9 (4096 tokens) done, 25s]
+[calibration chunk 10 (4096 tokens) done, 28s]
+[calibration chunk 11 (4096 tokens) done, 31s]
+[calibration chunk 12 (4096 tokens) done, 34s]
+[calibration chunk 13 (4096 tokens) done, 36s]
+[calibration chunk 14 (4096 tokens) done, 39s]
+[calibration chunk 15 (4096 tokens) done, 42s]
+[calibration chunk 16 (4096 tokens) done, 45s]
+calibration stats written to ~/.cache/bozenai/Qwen3.8-Flash-Next-Uncensored-oQ6e-mtp/calib_diag.bin (180 of 24576 layer-experts never routed)
+[calibrated: ~/.cache/bozenai/Qwen3.8-Flash-Next-Uncensored-oQ6e-mtp/calib_diag.bin]
+store opened in 1.23s (aux arena 8.13 GB)
+[building 4-bit experts for layers 0-47 (activation-weighted) -> ~/.cache/bozenai/Qwen3.8-Flash-Next-Uncensored-oQ6e-mtp/experts4_0-47_aw_v1.bin (one time)]
+[requant 4-bit experts (packed), activation-weighted: layer 0 done, 2s]
+[requant 4-bit experts (packed), activation-weighted: layer 1 done, 4s]
+[requant 4-bit experts (packed), activation-weighted: layer 2 done, 5s]
+[requant 4-bit experts (packed), activation-weighted: layer 3 done, 7s]
+[requant 4-bit experts (packed), activation-weighted: layer 4 done, 9s]
+[requant 4-bit experts (packed), activation-weighted: layer 5 done, 11s]
+[requant 4-bit experts (packed), activation-weighted: layer 6 done, 13s]
+[requant 4-bit experts (packed), activation-weighted: layer 7 done, 14s]
+[requant 4-bit experts (packed), activation-weighted: layer 8 done, 16s]
+[requant 4-bit experts (packed), activation-weighted: layer 9 done, 18s]
+[requant 4-bit experts (packed), activation-weighted: layer 10 done, 20s]
+[requant 4-bit experts (packed), activation-weighted: layer 11 done, 21s]
+[requant 4-bit experts (packed), activation-weighted: layer 12 done, 23s]
+[requant 4-bit experts (packed), activation-weighted: layer 13 done, 25s]
+[requant 4-bit experts (packed), activation-weighted: layer 14 done, 27s]
+[requant 4-bit experts (packed), activation-weighted: layer 15 done, 29s]
+[requant 4-bit experts (packed), activation-weighted: layer 16 done, 31s]
+[requant 4-bit experts (packed), activation-weighted: layer 17 done, 33s]
+[requant 4-bit experts (packed), activation-weighted: layer 18 done, 35s]
+[requant 4-bit experts (packed), activation-weighted: layer 19 done, 37s]
+[requant 4-bit experts (packed), activation-weighted: layer 20 done, 39s]
+[requant 4-bit experts (packed), activation-weighted: layer 21 done, 40s]
+[requant 4-bit experts (packed), activation-weighted: layer 22 done, 42s]
+[requant 4-bit experts (packed), activation-weighted: layer 23 done, 44s]
+[requant 4-bit experts (packed), activation-weighted: layer 24 done, 46s]
+[requant 4-bit experts (packed), activation-weighted: layer 25 done, 48s]
+[requant 4-bit experts (packed), activation-weighted: layer 26 done, 50s]
+[requant 4-bit experts (packed), activation-weighted: layer 27 done, 52s]
+[requant 4-bit experts (packed), activation-weighted: layer 28 done, 53s]
+[requant 4-bit experts (packed), activation-weighted: layer 29 done, 55s]
+[requant 4-bit experts (packed), activation-weighted: layer 30 done, 57s]
+[requant 4-bit experts (packed), activation-weighted: layer 31 done, 59s]
+[requant 4-bit experts (packed), activation-weighted: layer 32 done, 60s]
+[requant 4-bit experts (packed), activation-weighted: layer 33 done, 62s]
+[requant 4-bit experts (packed), activation-weighted: layer 34 done, 64s]
+[requant 4-bit experts (packed), activation-weighted: layer 35 done, 66s]
+[requant 4-bit experts (packed), activation-weighted: layer 36 done, 68s]
+[requant 4-bit experts (packed), activation-weighted: layer 37 done, 69s]
+[requant 4-bit experts (packed), activation-weighted: layer 38 done, 71s]
+[requant 4-bit experts (packed), activation-weighted: layer 39 done, 73s]
+[requant 4-bit experts (packed), activation-weighted: layer 40 done, 75s]
+[requant 4-bit experts (packed), activation-weighted: layer 41 done, 77s]
+[requant 4-bit experts (packed), activation-weighted: layer 42 done, 79s]
+[requant 4-bit experts (packed), activation-weighted: layer 43 done, 81s]
+[requant 4-bit experts (packed), activation-weighted: layer 44 done, 82s]
+[requant 4-bit experts (packed), activation-weighted: layer 45 done, 84s]
+[requant 4-bit experts (packed), activation-weighted: layer 46 done, 86s]
+[requant 4-bit experts (packed), activation-weighted: layer 47 done, 88s]
+[4-bit experts: 144 tensors from ~/.cache/bozenai/Qwen3.8-Flash-Next-Uncensored-oQ6e-mtp/experts4_0-47_aw_v1.bin]
+[building 4-bit dense weights (gdn,hc,shared) -> ~/.cache/bozenai/Qwen3.8-Flash-Next-Uncensored-oQ6e-mtp/dense4_gdn+hc+shared_aw_v1.bin (one time)]
+[requant 4-bit dense (gdn,hc,shared) layers 0-47, activation-weighted: 5s]
+[4-bit dense: 612 tensors from ~/.cache/bozenai/Qwen3.8-Flash-Next-Uncensored-oQ6e-mtp/dense4_gdn+hc+shared_aw_v1.bin]
+[4-bit MTP experts: 3 tensors]
+residency set: 14 buffers, 131.4 GB wired in 8.9s
+bozenai benchmark: Qwen3.8-Flash-Next-Uncensored-oQ6e-mtp | temperature 1, top_p 0.95, top_k 20 | thinking off | 1 x (6 code + 4 prose) prompts, up to 400 tokens each
+[warm-up ...]
+
+generation:
+  code   decode mean  200.4 tok/s  median  197.3  (min 192.8, max 214.7, n=6)   time to first token 118 ms
+  prose  decode mean  162.1 tok/s  median  162.7  (min 158.3, max 164.7, n=4)   time to first token 117 ms
+  (2.67 tokens per speculative round)
+
+long context (code: oMLX code_mixed corpus, prose: novel_en; prompt of N tokens, then 200 generated tokens):
+  kind  context |              prefill |                 decode | tok/round
+  code     1024 |     853 ms   1201 tok/s |   174.4 tok/s (200 tok) |      2.41
+  code    16384 |    3030 ms   5407 tok/s |   171.9 tok/s (200 tok) |      2.50
+  code    65536 |   11891 ms   5511 tok/s |   171.3 tok/s (200 tok) |      2.60
+  code   131072 |   24020 ms   5457 tok/s |   172.9 tok/s (200 tok) |      2.70
+  code   261120 |   49324 ms   5294 tok/s |   169.5 tok/s (200 tok) |      2.63
+ prose     1024 |     240 ms   4273 tok/s |   145.0 tok/s (200 tok) |      1.96
+ prose    16383 |    3012 ms   5439 tok/s |   143.0 tok/s (200 tok) |      2.00
+ prose    65536 |   12336 ms   5313 tok/s |   132.3 tok/s (200 tok) |      1.89
+ prose   131072 |   25493 ms   5142 tok/s |   138.4 tok/s (200 tok) |      2.04
+ prose   261120 |   53934 ms   4841 tok/s |   129.3 tok/s (200 tok) |      2.02

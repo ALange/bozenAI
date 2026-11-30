@@ -1,0 +1,18 @@
+bozenai benchmark: Qwen3.8-27B-Uncensored-MLX | temperature 1, top_p 0.95, top_k 20 | thinking off | 0 x (6 code + 4 prose) prompts, up to 400 tokens each
+(oMLX stopped during the run; build includes the staged-NAX verify kernel and the multi-row verify attention)
+
+long context (code: oMLX code_mixed corpus, prose: novel_en; prompt of N tokens, then 200 generated tokens; prefill = time to first token):
+  kind  context |              prefill |                 decode | tok/round
+  code     1024 |     947 ms   1082 tok/s |    60.9 tok/s (200 tok) |      2.06
+  code    16384 |   10232 ms   1601 tok/s |    44.8 tok/s (200 tok) |      1.00
+  code    65536 |   56883 ms   1152 tok/s |    30.4 tok/s (200 tok) |      1.00
+  code   131072 |  159577 ms    821 tok/s |    21.5 tok/s (200 tok) |      1.00
+  code   262143 |  502421 ms    522 tok/s |    13.6 tok/s (200 tok) |      1.00
+ prose     1024 |     952 ms   1076 tok/s |    53.9 tok/s (200 tok) |      1.83
+ prose    16384 |   10244 ms   1599 tok/s |    45.5 tok/s (200 tok) |      1.00
+ prose    65536 |   56876 ms   1152 tok/s |    30.4 tok/s (200 tok) |      1.00
+ prose   131072 |  159458 ms    822 tok/s |    21.5 tok/s (200 tok) |      1.00
+ prose    262144 |  502491 ms    522 tok/s |    13.6 tok/s (200 tok) |      1.00
+
+note: the 16,384 point runs plain (the spec gate is ids + max_tokens <= 16384); measured at 14,159 (spec on)
+bozenai decodes at 47.2 tok/s.

@@ -1,0 +1,31 @@
+BozenAI
+=======
+
+Copyright 2026 Adam Lange
+https://github.com/ALange/bozenAI
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE). Redistributions and derivative works
+(forks) must keep this NOTICE file, the copyright notices and the license, and must state which files were changed
+(Apache-2.0, section 4).
+
+Third-party code and designs
+----------------------------
+
+oMLX (https://github.com/jundot/omlx), Apache License 2.0 - see licenses/oMLX-LICENSE-Apache-2.0.txt:
+- crates/kernels/src/qwen4_exp/msl/attn_sparse_nax.metal
+    Port of the tensor-unit sparse attention design in oMLX's qsa_nax.py, adapted to this engine's token-list
+    selection format, with added speculative-verification (CTRL), split (flash-decoding) and dense variants.
+- crates/kernels/src/qwen4_exp/msl/gdn_pipe.metal, crates/kernels/src/qwen35/msl/gdn_pipe.metal
+    Generated from the pipelined gated-delta-net recurrence design ("kernel P") in oMLX's
+    custom_kernels/attention/gated_delta.py, adapted to this engine's memory layouts.
+- crates/kernels/src/qwen35/msl/qverify.metal (qvnax kernels)
+    Follows the design of oMLX's qwen35_packed_linear (tile-repacked native-int4 tensor-unit verify GEMM).
+These files were modified from the originals; the changes are described in their header comments.
+
+MLX (https://github.com/ml-explore/mlx), MIT License, Copyright (c) 2023 Apple Inc. - see licenses/MLX-LICENSE-MIT.txt:
+- crates/kernels/src/qwen35/msl/qgemm.metal (qmm_tgp, qmm_stg), crates/kernels/src/qwen35/msl/qverify.metal (qverify),
+  crates/kernels/src/qwen35/msl/attn_flash.metal (attn_fa, attn_fa1)
+    Written for this engine following the structure of MLX's quantized_nax.h (qmm_t_nax_tgp_impl,
+    qmm_t_nax_staged_impl) and steel attention (attention_nax) kernels.
+MLX and mlx-vlm (MIT) are also used as reference implementations for the numerical tests (oracle/*.py); they are
+not dependencies of the engine.

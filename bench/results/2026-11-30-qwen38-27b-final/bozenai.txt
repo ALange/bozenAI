@@ -1,0 +1,22 @@
+store opened in 294.30ms (aux arena 2.54 GB)
+residency set: 5 buffers, 19.4 GB wired in 993.3ms
+bozenai benchmark: Qwen3.8-27B-Uncensored-MLX | temperature 1, top_p 0.95, top_k 20 | thinking off | 1 x (6 code + 4 prose) prompts, up to 400 tokens each
+[warm-up ...]
+
+generation:
+  code   decode mean  142.7 tok/s  median  138.6  (min 133.5, max 156.6, n=6)   time to first token 67 ms
+  prose  decode mean   94.4 tok/s  median   93.3  (min 87.5, max 103.7, n=4)   time to first token 125 ms
+  (3.21 tokens per speculative round)
+
+long context (code: oMLX code_mixed corpus, prose: novel_en; prompt of N tokens, then 200 generated tokens):
+  kind  context |              prefill |                 decode | tok/round
+  code     1024 |     516 ms   1983 tok/s |   106.4 tok/s (200 tok) |      2.94
+  code    16384 |    8380 ms   1955 tok/s |    87.3 tok/s (200 tok) |      2.60
+  code    65536 |   42215 ms   1552 tok/s |    86.8 tok/s (200 tok) |      2.99
+  code   131072 |  109465 ms   1197 tok/s |    65.8 tok/s (200 tok) |      2.60
+  code   262144 |  335406 ms    782 tok/s |    50.7 tok/s (200 tok) |      2.50
+ prose     1024 |     574 ms   1785 tok/s |    86.1 tok/s (200 tok) |      2.44
+ prose    16384 |    9597 ms   1707 tok/s |    73.0 tok/s (200 tok) |      1.90
+ prose    65536 |   47228 ms   1388 tok/s |    67.1 tok/s (200 tok) |      2.20
+ prose   131072 |  119978 ms   1092 tok/s |    58.5 tok/s (200 tok) |      2.17
+ prose   262144 |  343021 ms    764 tok/s |    42.5 tok/s (200 tok) |      2.08

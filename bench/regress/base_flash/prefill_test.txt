@@ -1,0 +1,4 @@
+  OK  rows 0..2000 (dense regime) n=12288000 max|d|=0.0156 (max|ref|=5.41) rel_rms=3.17e-4
+  OK  rows 2100..3002 (sparse regime) n=5541888 max|d|=0.0674 (max|ref|=5.47) rel_rms=6.07e-4
+  OK  rows 0..2000 (dense regime) n=12288000 max|d|=0.0156 (max|ref|=5.41) rel_rms=6.00e-4
+  BAD rows 2100..3002 (sparse regime) n=5541888 max|d|=1.1475 (max|ref|=5.47) rel_rms=7.05e-2
