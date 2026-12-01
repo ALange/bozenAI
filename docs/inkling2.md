@@ -391,3 +391,27 @@ Long-context decode: attn_dec3 with 256-key splits (attn_dec4 lane-per-key varia
   collected by the channel splitter and returned as OpenAI `tool_calls` (arguments as a JSON string), streamed as one
   delta, `finish_reason: "tool_calls"`, content null when empty. Round trip checked live (call -> tool result -> answer).
 - Dashboard: 27B and Inkling prefix caches publish their usage (entries / bytes / budget) to `/metrics`.
+
+## Concurrency (`serve --concurrency N`, 2026-12-01)
+- Own kernel set `inkling2_b` (`crates/kernels/src/inkling2_batch/msl`, selected by `Kernels::new_batch`; the
+  single-user pipelines are unchanged). Batch-only differences: KV rows addressed through `kmask` (sliding-window
+  visits keep a 2,048-row ring: window 1,024 + a prefill chunk of <= 1,024 rows, and rejected verify rows never reach a
+  key the window still needs), `router_norm3` holds up to 64 rows, and the router / loop controller keep their decode
+  variants up to 64 rows (`dec_rows`; the prefill variants at 17..48 rows cost up to 20 ms per round: `loop_mma_hid`
+  runs one threadgroup per 32 rows).
+- `arch/inkling2/batch.rs`: per round, rollbacks + drafter context + drafts of all sequences (pass A), one verify
+  forward over the rows of all sequences (pass B: projections, controllers, router, experts and LM head once for all
+  rows; `kv_prep` / `qr_prep` / attention partials + combine / short convs per sequence in one level each), exact
+  acceptance per sequence on the host. One depth per round from the sequences' acceptance EMAs x a measured
+  cost[sequences][depth] table. Experts: per-pair kernels up to 27 rows, grouped GEMMs from 28.
+- Drafter (`DSpark::draft_batched` / `context_batched`): the three layers' projections, MLPs and the draft head run once
+  over all sequences' 8-row blocks (tensor-unit GEMM above 16 rows); RoPE prep, ring attention and the Markov steps per
+  sequence. Draft time at 8 sequences 5.9 -> 2.8 ms.
+- Admission prefills straight into the slot (chunks <= 1,024 rows) through the shared prefix cache (ring-aware
+  restore / insert); the single-user KV is released when batching is enabled.
+- Correctness (`bozenai batch-test --b N [--pad N]`): with the same draft depth and per-sequence drafter, batched
+  greedy tokens are bit-identical to single-user decoding at 2 / 4 / 8 sequences (<= 16 rows) and for 5,000-token
+  prompts (rings wrapped, 1,024-row chunks on both sides). Otherwise outputs follow single-user decoding until a
+  near-tie: the attention split partition and the multi-row kernel variants depend on the verify row count, as
+  different draft depths do in single-user decoding.
+- Results: [`bench/results/2026-12-01-inkling-concurrency.md`](../bench/results/2026-12-01-inkling-concurrency.md).

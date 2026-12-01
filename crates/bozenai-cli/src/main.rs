@@ -1,4 +1,5 @@
 mod arch;
+mod chat;
 mod engine;
 mod gguf_convert;
 mod reasoning;
@@ -3099,6 +3100,70 @@ fn stats_complete(stats: &Path, dense: &Path) -> bool {
 /// Runs as a separate process, so the calibration pass's weights are released before this process loads the model.
 /// Dev: batched-decode throughput without HTTP. `batch-bench --model M [--b 1,2,4,8] [--rounds 40] [--tokens 300] [--temp 1]`
 /// admits B copies of distinct code prompts, then steps until all finish; prints GPU ms/round (BOZEN_TIMING) and aggregate tok/s.
+/// Dev: `batch-test --model M [--b 4] [--tokens 120]`: greedy tokens of B prompts decoded together (`--concurrency`
+/// path) against each prompt decoded alone. Reports the identical prefix length per prompt (row-count dependent
+/// reductions may flip a near-tie later on; the first divergence is printed).
+fn batch_test(a: &[String]) -> Result<(), String> {
+    let model = config::resolve_model(a)?;
+    let b: usize = arg_val(a, "--b").and_then(|x| x.parse().ok()).unwrap_or(4);
+    let max_tokens: usize = arg_val(a, "--tokens").and_then(|x| x.parse().ok()).unwrap_or(120);
+    let pad_ctx: usize = arg_val(a, "--pad").and_then(|x| x.parse::<usize>().ok()).unwrap_or(0) * 2 + 8192;
+    let ctx = pad_ctx;
+    let dev = metal_rt::Device::new()?;
+    let tk = tokenizer::Tokenizer::load(&model)?;
+    let mut engine = engine::load(&model, &dev, ctx)?;
+    let texts = ["Write a Rust function that returns the n-th Fibonacci number iteratively.", "Explain in three sentences why the sky is blue.",
+                 "List five prime numbers and say why each is prime.", "Write a haiku about Kraków in winter.", "def quicksort(a):\n    # complete this Python function",
+                 "What is the capital of Australia? Answer briefly.", "Translate to Polish: The weather is nice today.", "Give me a JSON object describing a cat."];
+    // --pad N: about N tokens of distinct filler before each question (long prompts: KV rings wrap, prefill chunks)
+    let pad: usize = arg_val(a, "--pad").and_then(|x| x.parse().ok()).unwrap_or(0);
+    let prompts: Vec<Vec<u32>> = (0..b).map(|i| {
+        let filler: String = (0..pad / 12).map(|j| format!("note {i}-{j}: the quick brown fox jumps over the lazy dog.\n")).collect();
+        tk.encode(&engine.render(&[("user", &format!("{filler}{}", texts[i % texts.len()]))], false, tokenizer::Effort::Xhigh))
+    }).collect();
+    let ctx = ctx.max(prompts.iter().map(|p| p.len()).max().unwrap_or(0) + max_tokens + 64);
+    let mut solo = Vec::new();
+    for p in &prompts {
+        let mut out = Vec::new();
+        engine.generate(engine::GenReq { ids: p, max_tokens, ctx, sampling: None }, &mut |t| out.push(t))?;
+        solo.push(out);
+    }
+    engine.enable_concurrency(b, ctx)?;
+    let mut got: Vec<Vec<u32>> = vec![Vec::new(); b];
+    let mut slot_of = vec![0usize; b];
+    let mut live = 0usize;
+    for i in 0..b {
+        let (slot, first, _) = engine.batch_admit(&prompts[i], max_tokens, None)?;
+        slot_of[i] = slot;
+        if let Some(f) = first { got[i].push(f); live += 1; }
+    }
+    let t0 = Instant::now();
+    let mut n = 0usize;
+    while live > 0 {
+        for o in engine.batch_step()? {
+            let i = slot_of.iter().position(|&s| s == o.slot).unwrap();
+            n += o.toks.len();
+            got[i].extend(o.toks);
+            if o.done { live -= 1; }
+        }
+    }
+    println!("batched: {n} tokens in {:.2} s ({:.1} tok/s aggregate)", t0.elapsed().as_secs_f64(), n as f64 / t0.elapsed().as_secs_f64());
+    let mut all = true;
+    for i in 0..b {
+        let same = solo[i].iter().zip(&got[i]).take_while(|(x, y)| x == y).count();
+        let ok = same == solo[i].len() && same == got[i].len();
+        all &= ok;
+        println!("prompt {i}: solo {} tokens, batched {}, identical prefix {same}{}", solo[i].len(), got[i].len(), if ok { " (identical)" } else { "" });
+        if !ok {
+            let ctxs = same.saturating_sub(4);
+            println!("   solo   : {:?}", tk.decode(&solo[i][ctxs..(same + 8).min(solo[i].len())]));
+            println!("   batched: {:?}", tk.decode(&got[i][ctxs..(same + 8).min(got[i].len())]));
+        }
+    }
+    println!("{}", if all { "batch-test: all identical" } else { "batch-test: divergence (see above)" });
+    Ok(())
+}
+
 fn batch_bench(a: &[String]) -> Result<(), String> {
     let model = config::resolve_model(a)?;
     let bs: Vec<usize> = arg_val(a, "--b").unwrap_or("1,2,4,8".into()).split(',').filter_map(|x| x.parse().ok()).collect();
@@ -4245,7 +4310,7 @@ fn bench_remote(a: &[String], url: &str, so: (f32, f32, usize, u64), reps: usize
     Ok(())
 }
 
-const DEV_COMMANDS: &[&str] = &["dev", "batch-bench", "vision-pre-test", "vit-test", "bench-qmv-wide", "inspect", "qmv-test", "hc-test", "moe-test", "bench-gemm", "bench-qgemm", "bench-moe", "gdn-test", "bench-gdn", "profile-gdn", "attn-test", "bench-attn", "bench-dispatch", "inkling-test", "inkling-load", "ink-vit-test", "model-test", "layer-test", "tok-test", "tok-dump", "generate-dev", "profile-model", "moe-prefill-test", "hc-fused-test", "bench-moe-t", "bench-moe-prefill", "bench-moe-stages", "bench-hc-stages", "idx-test", "decode-bench", "mtp-accept", "spec-test", "verify-test", "row-diag", "prefill-test", "det-test", "pf-det", "chat-test", "bench-overlap", "bench-i8", "bench-dense-a8", "chunk-test", "bench-layout-i8", "bench-layout-in", "bench-qmv-mt", "bench-hc-prefill", "ppl", "bench-layout", "bench-moe-a8", "bench-bw", "bench-qmv", "q35-test", "q35-probe", "q35-recur", "q35-bench-qmv", "q35-bench-qverify", "qverify-unit", "qverify-probe", "attn-row-test", "verify-diff", "q35-profile", "q35-bench-attn", "q35-gqa-test", "q35-bench-a8", "q35-mtp-tf", "gguf-diff"];
+const DEV_COMMANDS: &[&str] = &["dev", "batch-bench", "batch-test", "vision-pre-test", "vit-test", "bench-qmv-wide", "inspect", "qmv-test", "hc-test", "moe-test", "bench-gemm", "bench-qgemm", "bench-moe", "gdn-test", "bench-gdn", "profile-gdn", "attn-test", "bench-attn", "bench-dispatch", "inkling-test", "inkling-load", "ink-vit-test", "model-test", "layer-test", "tok-test", "tok-dump", "generate-dev", "profile-model", "moe-prefill-test", "hc-fused-test", "bench-moe-t", "bench-moe-prefill", "bench-moe-stages", "bench-hc-stages", "idx-test", "decode-bench", "mtp-accept", "spec-test", "verify-test", "row-diag", "prefill-test", "det-test", "pf-det", "chat-test", "bench-overlap", "bench-i8", "bench-dense-a8", "chunk-test", "bench-layout-i8", "bench-layout-in", "bench-qmv-mt", "bench-hc-prefill", "ppl", "bench-layout", "bench-moe-a8", "bench-bw", "bench-qmv", "q35-test", "q35-probe", "q35-recur", "q35-bench-qmv", "q35-bench-qverify", "qverify-unit", "qverify-probe", "attn-row-test", "verify-diff", "q35-profile", "q35-bench-attn", "q35-gqa-test", "q35-bench-a8", "q35-mtp-tf", "gguf-diff"];
 
 const HELP: &str = "bozenai - fast local LLM inference on Apple Silicon (Metal)
 
@@ -4967,6 +5032,7 @@ fn run() -> Result<(), String> {
         Some("bench-attn") => bench_attn(arg(2, "bozenai bench-attn <model_dir>")?.into()),
         Some("bench-dispatch") => bench_dispatch(),
         Some("batch-bench") => batch_bench(&a),
+        Some("batch-test") => batch_test(&a),
         Some("vision-pre-test") => vision_pre_test(&a),
         Some("vit-test") => vit_test(&a),
         Some("bench-qmv-wide") => bench_qmv_wide(&a),

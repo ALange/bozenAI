@@ -15,6 +15,18 @@ impl Entry { fn bytes(&self) -> usize { self.kv.iter().map(|x| x.1.len() * 2).su
 pub struct PrefixCache { entries: Vec<Entry>, tick: u64, budget: usize, pub enabled: bool }
 
 struct P(usize); unsafe impl Send for P {}
+
+/// Rows [r0, r0 + n) of a visit cache as contiguous (physical row, row offset within the range, rows) pieces: one for a
+/// linear cache, up to two for a ring (`kmask` = ring rows - 1).
+fn pieces(r0: usize, n: usize, kmask: u32) -> Vec<(usize, usize, usize)> {
+    if kmask == u32::MAX || n == 0 { return vec![(r0, 0, n)]; }
+    let ring = kmask as usize + 1;
+    let p0 = r0 & kmask as usize;
+    let first = n.min(ring - p0);
+    let mut v = vec![(p0, 0, first)];
+    if first < n { v.push((0, first, n - first)); }
+    v
+}
 fn par_copy(jobs: Vec<(usize, usize, usize)>) {   // (src, dst, len)
     std::thread::scope(|s| {
         let per = jobs.len().div_ceil(8).max(1);
@@ -49,8 +61,10 @@ impl PrefixCache {
         let e = &self.entries[i];
         let mut jobs = Vec::new();
         for (vs, (r0, k, v)) in st.visits.iter_mut().zip(&e.kv) {
-            jobs.push((k.as_ptr() as usize, metal_rt::contents_ptr(&vs.kc) as usize + r0 * ROW, k.len()));
-            jobs.push((v.as_ptr() as usize, metal_rt::contents_ptr(&vs.vc) as usize + r0 * ROW, v.len()));
+            for (phys, off, rows) in pieces(*r0, k.len() / ROW, vs.kmask) {
+                jobs.push((k.as_ptr() as usize + off * ROW, metal_rt::contents_ptr(&vs.kc) as usize + phys * ROW, rows * ROW));
+                jobs.push((v.as_ptr() as usize + off * ROW, metal_rt::contents_ptr(&vs.vc) as usize + phys * ROW, rows * ROW));
+            }
             vs.len = e.b;
         }
         for (j, vs) in st.visits.iter().enumerate() { jobs.push((e.conv.as_ptr() as usize + j * CONV_LEN, metal_rt::contents_ptr(&vs.conv) as usize, CONV_LEN)); }
@@ -75,8 +89,10 @@ impl PrefixCache {
         }
         let mut conv = vec![0u8; st.visits.len() * CONV_LEN];
         for (vs, (r0, k, v)) in st.visits.iter().zip(kv.iter_mut()) {
-            jobs.push((metal_rt::contents_ptr(&vs.kc) as usize + *r0 * ROW, k.as_mut_ptr() as usize, k.len()));
-            jobs.push((metal_rt::contents_ptr(&vs.vc) as usize + *r0 * ROW, v.as_mut_ptr() as usize, v.len()));
+            for (phys, off, rows) in pieces(*r0, k.len() / ROW, vs.kmask) {
+                jobs.push((metal_rt::contents_ptr(&vs.kc) as usize + phys * ROW, k.as_mut_ptr() as usize + off * ROW, rows * ROW));
+                jobs.push((metal_rt::contents_ptr(&vs.vc) as usize + phys * ROW, v.as_mut_ptr() as usize + off * ROW, rows * ROW));
+            }
         }
         for (j, vs) in st.visits.iter().enumerate() { jobs.push((metal_rt::contents_ptr(&vs.conv) as usize, conv.as_mut_ptr() as usize + j * CONV_LEN, CONV_LEN)); }
         let ring = ring.map(|(bufs, rowsf)| {

@@ -261,23 +261,58 @@ impl Effort {
 
 /// Qwen3.8 chat template (text-only subset): optional system message, user/assistant turns, thinking mode.
 pub fn chat_prompt(messages: &[(&str, &str)], thinking: bool, effort: Effort) -> String {
+    use crate::chat::{py_json, split_assistant, TOOLS_ROLE};
     let instr = if !thinking { "" } else { match effort {
         Effort::Xhigh | Effort::High => "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.",
         Effort::Low => "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.",
         Effort::Medium => "" } };
+    let tools: Vec<serde_json::Value> = messages.iter().filter(|(r, _)| *r == TOOLS_ROLE)
+        .flat_map(|(_, c)| serde_json::from_str::<Vec<serde_json::Value>>(c).unwrap_or_default()).collect();
+    let msgs: Vec<(&str, &str)> = messages.iter().copied().filter(|(r, _)| *r != TOOLS_ROLE).collect();
     let mut s = String::new();
-    let mut rest = messages;
-    if let Some(("system", c)) = rest.first().copied() {
-        let c = c.trim();
-        if !c.is_empty() { s += &format!("<|im_start|>system\n{}{c}<|im_end|>\n", if instr.is_empty() { String::new() } else { format!("{instr}\n\n") }); }
-        else if !instr.is_empty() { s += &format!("<|im_start|>system\n{instr}<|im_end|>\n"); }
-        rest = &rest[1..];
+    let mut rest: &[(&str, &str)] = &msgs;
+    let sys = match rest.first().copied() { Some(("system", c)) => { rest = &rest[1..]; Some(c.trim()) } _ => None };
+    if !tools.is_empty() {
+        s += "<|im_start|>system\n";
+        if !instr.is_empty() { s += instr; s += "\n\n"; }
+        s += "# Tools\n\nYou have access to the following functions:\n\n<tools>";
+        for t in &tools { s += "\n"; s += &py_json(t); }
+        s += "\n</tools>";
+        s += QWEN_TOOL_INSTR;
+        if let Some(c) = sys.filter(|c| !c.is_empty()) { s += "\n\n"; s += c; }
+        s += "<|im_end|>\n";
+    } else if let Some(c) = sys.filter(|c| !c.is_empty()) {
+        s += &format!("<|im_start|>system\n{}{c}<|im_end|>\n", if instr.is_empty() { String::new() } else { format!("{instr}\n\n") });
     } else if !instr.is_empty() { s += &format!("<|im_start|>system\n{instr}<|im_end|>\n"); }
-    for (role, content) in rest {
-        let c = if *role == "assistant" { crate::reasoning::assistant_content(content).trim() } else { content.trim() };
-        match *role {
-            "user" => s += &format!("<|im_start|>user\n{c}<|im_end|>\n"),
-            "assistant" => s += &format!("<|im_start|>assistant\n<think>\n\n</think>\n\n{c}<|im_end|>\n"),
+    for (i, (role, content)) in rest.iter().enumerate() {
+        let base = role.split(':').next().unwrap_or(role);
+        match base {
+            "user" => s += &format!("<|im_start|>user\n{}<|im_end|>\n", content.trim()),
+            "assistant" => {
+                let (reasoning, text, calls) = split_assistant(content);
+                let c = crate::reasoning::assistant_content(text).trim();
+                s += &format!("<|im_start|>assistant\n<think>\n{}\n</think>\n\n{c}", reasoning.trim());
+                for (j, (name, args)) in calls.iter().enumerate() {
+                    s += if j > 0 { "\n<tool_call>\n<function=" } else if !c.is_empty() { "\n\n<tool_call>\n<function=" } else { "<tool_call>\n<function=" };
+                    s += name; s += ">\n";
+                    if let Ok(serde_json::Value::Object(m)) = serde_json::from_str::<serde_json::Value>(args) {
+                        for (k, v) in &m {
+                            s += "<parameter="; s += k; s += ">\n";
+                            match v { serde_json::Value::String(x) => s += x, x => s += &py_json(x) }
+                            s += "\n</parameter>\n";
+                        }
+                    }
+                    s += "</function>\n</tool_call>";
+                }
+                s += "<|im_end|>\n";
+            }
+            "tool" => {
+                let prev_tool = i > 0 && rest[i - 1].0.split(':').next() == Some("tool");
+                let next_tool = rest.get(i + 1).map_or(false, |(r, _)| r.split(':').next() == Some("tool"));
+                if !prev_tool { s += "<|im_start|>user"; }
+                s += "\n<tool_response>\n"; s += content.trim(); s += "\n</tool_response>";
+                if !next_tool { s += "<|im_end|>\n"; }
+            }
             _ => {}
         }
     }
@@ -285,6 +320,9 @@ pub fn chat_prompt(messages: &[(&str, &str)], thinking: bool, effort: Effort) ->
     s += if thinking { "<think>\n" } else { "<think>\n\n</think>\n\n" };
     s
 }
+
+/// The Qwen3.8 template's fixed tool-calling instructions (after `</tools>`).
+const QWEN_TOOL_INSTR: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
 
 
 /// Retain incomplete UTF-8 across tokenizer byte fragments.

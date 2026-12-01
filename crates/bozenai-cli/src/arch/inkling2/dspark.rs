@@ -28,6 +28,7 @@ const SOFTCAP: f32 = 30.0;
 fn v(b: &Buffer) -> View<'_> { View::new(b) }
 
 /// An owned 8-bit affine (g64) weight in the MLX layout the qmv kernels read.
+#[derive(Clone)]
 pub struct Q8 { w: Buffer, s: Buffer, b: Buffer, n: usize, k: usize }
 impl Q8 {
     fn q(&self) -> QWeight<'_> { QWeight { w: v(&self.w), scales: v(&self.s), biases: v(&self.b), bits: 8, group_size: 64, n: self.n, k: self.k } }
@@ -95,6 +96,7 @@ fn ranking(st: &Store) -> Vec<u32> {
     ids
 }
 
+#[derive(Clone)]
 struct DLayer<'a> {
     q: Q8, k: Q8, v: Q8, o: Q8, kc: Q8, vc: Q8, gate: Q8, up: Q8, down: Q8,
     in_norm: View<'a>, post_norm: View<'a>, q_norm: View<'a>, k_norm: View<'a>, k_norm_ctx: View<'a>,
@@ -123,7 +125,33 @@ pub struct DSpark<'a> {
     pub fed: usize,
 }
 
+fn at(b: &Buffer, row: usize, w: usize) -> View<'_> { View { buf: b, offset: row * w * 2 } }
+
+/// Multi-row product of the drafter: the tensor-unit GEMM from 17 rows (aligned 8-bit), the multi-row matvec below.
+fn dmm(k: &mut Kernels, p: &Pass, w: &QWeight, m: usize, x: View, y: View) -> Result<(), String> {
+    if m > ik::MAX_ROWS && w.bits == 8 && w.w.offset % 16 == 0 && w.k % 64 == 0 && std::env::var("BOZEN_INKB_DRAFT_NO_GEMM").is_err() { return k.qgemm(p, w, m, x, y); }
+    k.qmv(p, ik::default_qmv_cfg(w.n, w.k), w, m, x, y)
+}
+
+/// Staging rows of the batched drafter (`--concurrency`): `rows` = sequences x BLOCK.
+pub struct DStage {
+    pub rows: usize,
+    h: Buffer, xn: Buffer, pq: Buffer, pk: Buffer, pv: Buffer, q: Buffer, bk: Buffer, att: Buffer, o: Buffer,
+    g: Buffer, u: Buffer, a: Buffer, mlp: Buffer, dhid: Buffer, dlog: Buffer, mix: Buffer, ck: Buffer, cv: Buffer,
+}
+impl DStage {
+    pub fn new(dev: &Device, seqs: usize, nv: usize) -> Result<Self, String> {
+        let r = seqs * BLOCK;
+        let al = |n: usize| dev.alloc(n);
+        Ok(Self { rows: r, h: al(r * H * 2)?, xn: al(r * H * 2)?, pq: al(r * 3072 * 2)?, pk: al(r * 1024 * 2)?, pv: al(r * 1024 * 2)?,
+                  q: al(r * 3072 * 2)?, bk: al(r * 1024 * 2)?, att: al(r * 3072 * 2)?, o: al(r * H * 2)?, g: al(r * DI * 2)?, u: al(r * DI * 2)?,
+                  a: al(r * DI * 2)?, mlp: al(r * H * 2)?, dhid: al(seqs * BLOCK * H * 2)?, dlog: al(seqs * BLOCK * nv * 2)?,
+                  mix: al(3 * r * H * 2)?, ck: al(r * 1024 * 2)?, cv: al(r * 1024 * 2)? })
+    }
+}
+
 impl<'a> DSpark<'a> {
+    pub fn nv(&self) -> usize { self.nv }
     pub fn available(st: &Store) -> bool { st.ck.tensors.contains_key("markov_head.markov_w1.weight") && st.ck.tensors.contains_key("fuse_weight") }
 
     pub fn load(st: &'a Store, model: &Model<'a>, k: &mut Kernels, dev: &Device) -> Result<Self, String> {
@@ -207,6 +235,259 @@ impl<'a> DSpark<'a> {
         };
         eprintln!("[DSpark drafter: 3 layers (8-bit), draft vocabulary {}, Markov fold {:.0} MB, loaded in {:.1?}]", s.nv, (257 * s.nv * 2) as f64 / 1e6, t0.elapsed());
         Ok(s)
+    }
+
+    /// A drafter for another sequence (`--concurrency` slots): the weights, tap weights and the Markov fold / draft
+    /// head are shared, the context ring and all per-draft buffers are its own.
+    pub fn fork(&self, dev: &Device) -> Result<Self, String> {
+        let al = |n: usize| dev.alloc(n);
+        let r = ik::MAX_ROWS;
+        let nv = self.nv;
+        Ok(Self {
+            layers: self.layers.clone(), norm: self.norm, mask_embed: self.mask_embed, mixw: self.mixw.clone(), alpha: self.alpha.clone(),
+            rnn_w: self.rnn_w, rnn_b: self.rnn_b, w1: self.w1, fold: self.fold.clone(), nv, head: self.head.clone(), vmap: self.vmap.clone(),
+            ring_k: (0..LAYERS).map(|_| al(RING * 1024 * 2)).collect::<Result<_, _>>()?,
+            ring_v: (0..LAYERS).map(|_| al(RING * 1024 * 2)).collect::<Result<_, _>>()?,
+            ids: al(64)?, h: al(BLOCK * H * 2)?, xn: al(BLOCK * H * 2)?, pq: al(BLOCK * 3072 * 2)?, pk: al(BLOCK * 1024 * 2)?,
+            pv: al(BLOCK * 1024 * 2)?, q: al(BLOCK * 3072 * 2)?, bk: al(BLOCK * 1024 * 2)?, att: al(BLOCK * 3072 * 2)?,
+            o: al(BLOCK * H * 2)?, g: al(BLOCK * DI * 2)?, u: al(BLOCK * DI * 2)?, a: al(BLOCK * DI * 2)?, mlp: al(BLOCK * H * 2)?,
+            mix: al(4 * ik::MAX_ROWS * H * 2)?, ck: al(r * 1024 * 2)?, cv: al(r * 1024 * 2)?, part: al(BLOCK * 24 * NS * 130 * 4)?,
+            dhid: al(BLOCK * H * 2)?, dlog: al(BLOCK * nv * 2)?,
+            state: al(256 * 2)?, zeros: al(256 * 2)?, proj: al(768 * 2)?, parts: al(VOCAB.div_ceil(1024) * 8)?, tokens: al(64)?,
+            rowsf: al(H * 2)?, qlog: al(VOCAB * 4)?, cidx: al(64 * 4)?, cval: al(64 * 4)?, qid: al(BLOCK * 64 * 4)?, qp: al(BLOCK * 64 * 4)?, cid: al(VOCAB.div_ceil(1024) * 32 * 4)?, fed: 0,
+        })
+    }
+
+    /// `context` for several drafters at once (one per sequence; rows row0 .. row0 + n of `sc` each), every stage of all
+    /// drafters in one dependency level.
+    pub fn context_multi(ds: &mut [&mut DSpark<'a>], k: &mut Kernels, p: &Pass, sc: &Scratch, rows: &[(usize, usize)]) -> Result<(), String> {
+        if ds.is_empty() { return Ok(()); }
+        p.concurrent("ds_ctx");
+        for (d, &(row0, n)) in ds.iter().zip(rows) {
+            assert!(n >= 1 && n <= ik::MAX_ROWS);
+            k.ds_mix(p, v(&sc.taps), v(&sc.fin), v(&d.alpha), v(&d.mixw), v(&d.mix), ik::PREFILL_ROWS, row0, n)?;
+        }
+        p.barrier();
+        for l in 0..LAYERS {
+            for (d, &(_, n)) in ds.iter().zip(rows) {
+                let dl = &d.layers[l];
+                let mixl = View { buf: &d.mix, offset: l * n * H * 2 };
+                k.qmv(p, ik::default_qmv_cfg(1024, H), &dl.kc.q(), n, mixl, v(&d.ck))?;
+                k.qmv(p, ik::default_qmv_cfg(1024, H), &dl.vc.q(), n, mixl, v(&d.cv))?;
+            }
+            p.barrier();
+            for (d, &(_, n)) in ds.iter().zip(rows) {
+                let dl = &d.layers[l];
+                k.ds_prep(p, v(&d.ck), Some(dl.k_norm_ctx), v(&d.ring_k[l]), 8, n, d.fed, true, RING, THETA)?;
+                k.ds_prep(p, v(&d.cv), None, v(&d.ring_v[l]), 8, n, d.fed, false, RING, THETA)?;
+            }
+            p.barrier();
+        }
+        for (d, &(_, n)) in ds.iter_mut().zip(rows) {
+            k.copy8(p, View { buf: &d.mix, offset: (3 * n + n - 1) * H * 2 }, v(&d.rowsf), H * 2)?;
+            d.fed += n;
+        }
+        p.barrier();
+        p.set_auto_barrier(true);
+        Ok(())
+    }
+
+    /// `draft` for several drafters at once (same depth), stage by stage across the drafters.
+    pub fn draft_multi(ds: &mut [&mut DSpark<'a>], k: &mut Kernels, p: &Pass, model: &Model<'_>, anchors: &[u32], depth: usize,
+                       samp: &[Option<(f32, f32, usize, u32)>]) -> Result<(), String> {
+        assert!(depth >= 1 && depth < BLOCK);
+        if ds.is_empty() { return Ok(()); }
+        p.concurrent("ds_draft");
+        for (d, &a) in ds.iter().zip(anchors) {
+            unsafe { *(metal_rt::contents_ptr(&d.ids) as *mut u32) = a };
+            k.embed8(p, &model.embed, v(&d.ids), v(&d.xn), 1)?;
+            k.copy8(p, v(&d.zeros), v(&d.state), 256 * 2)?;
+        }
+        p.barrier();
+        for d in ds.iter() {
+            k.rmsnorm(p, v(&d.xn), model.embed_norm, v(&d.h), H, 1, ik::RMS_EPS)?;
+            for r in 1..BLOCK { k.copy8(p, d.mask_embed, View { buf: &d.h, offset: r * H * 2 }, H * 2)?; }
+        }
+        p.barrier();
+        for l in 0..LAYERS {
+            for d in ds.iter() { k.rmsnorm(p, v(&d.h), d.layers[l].in_norm, v(&d.xn), H, BLOCK, ik::RMS_EPS)?; }
+            p.barrier();
+            for d in ds.iter() {
+                let dl = &d.layers[l];
+                k.qmv(p, ik::default_qmv_cfg(3072, H), &dl.q.q(), BLOCK, v(&d.xn), v(&d.pq))?;
+                k.qmv(p, ik::default_qmv_cfg(1024, H), &dl.k.q(), BLOCK, v(&d.xn), v(&d.pk))?;
+                k.qmv(p, ik::default_qmv_cfg(1024, H), &dl.v.q(), BLOCK, v(&d.xn), v(&d.pv))?;
+            }
+            p.barrier();
+            for d in ds.iter() {
+                let dl = &d.layers[l];
+                k.ds_prep(p, v(&d.pq), Some(dl.q_norm), v(&d.q), 24, BLOCK, d.fed, true, 0, THETA)?;
+                k.ds_prep(p, v(&d.pk), Some(dl.k_norm), v(&d.bk), 8, BLOCK, d.fed, true, 0, THETA)?;
+            }
+            p.barrier();
+            for d in ds.iter() {
+                let nring = d.fed.min(WINDOW);
+                k.ds_attn(p, v(&d.q), v(&d.ring_k[l]), v(&d.ring_v[l]), v(&d.bk), v(&d.pv), v(&d.part), v(&d.att), nring, d.fed - nring, RING, NS)?;
+            }
+            p.barrier();
+            for d in ds.iter() { k.qmv(p, ik::default_qmv_cfg(H, 3072), &d.layers[l].o.q(), BLOCK, v(&d.att), v(&d.o))?; }
+            p.barrier();
+            for d in ds.iter() { k.ds_add(p, v(&d.h), v(&d.o), v(&d.h), BLOCK * H)?; }
+            p.barrier();
+            for d in ds.iter() { k.rmsnorm(p, v(&d.h), d.layers[l].post_norm, v(&d.xn), H, BLOCK, ik::RMS_EPS)?; }
+            p.barrier();
+            for d in ds.iter() {
+                let dl = &d.layers[l];
+                k.qmv(p, ik::default_qmv_cfg(DI, H), &dl.gate.q(), BLOCK, v(&d.xn), v(&d.g))?;
+                k.qmv(p, ik::default_qmv_cfg(DI, H), &dl.up.q(), BLOCK, v(&d.xn), v(&d.u))?;
+            }
+            p.barrier();
+            for d in ds.iter() { k.ds_silu_mul(p, v(&d.g), v(&d.u), v(&d.a), BLOCK * DI)?; }
+            p.barrier();
+            for d in ds.iter() { k.qmv(p, ik::default_qmv_cfg(H, DI), &d.layers[l].down.q(), BLOCK, v(&d.a), v(&d.mlp))?; }
+            p.barrier();
+            for d in ds.iter() { k.ds_add(p, v(&d.h), v(&d.mlp), v(&d.h), BLOCK * H)?; }
+            p.barrier();
+        }
+        for d in ds.iter() { k.rmsnorm(p, View { buf: &d.h, offset: H * 2 }, d.norm, v(&d.dhid), H, depth, ik::RMS_EPS)?; }
+        p.barrier();
+        for d in ds.iter() {
+            match &d.head { Some(h) => k.qmv(p, ik::default_qmv_cfg(d.nv, H), &h.q(), depth, v(&d.dhid), v(&d.dlog))?,
+                            None => k.qmv(p, ik::default_qmv_cfg(VOCAB, H), &model.lm_head, depth, v(&d.dhid), v(&d.dlog))? }
+        }
+        p.barrier();
+        for step in 0..depth {
+            for ((d, &a), sm) in ds.iter().zip(anchors).zip(samp) {
+                k.mk_step(p, v(&d.state), d.w1, v(&d.dhid), v(&d.rowsf), d.rnn_w, d.rnn_b, v(&d.parts), v(&d.tokens),
+                          v(&d.proj), v(&d.fold), View { buf: &d.dlog, offset: step * d.nv * 2 },
+                          sm.map(|(t, tp, kk, seed)| (t, tp, kk, seed, v(&d.qlog), v(&d.cidx), v(&d.cval), v(&d.qid), v(&d.qp), v(&d.cid))),
+                          a, step, SOFTCAP, d.nv, d.vmap.as_ref().map(|b| v(b)))?;
+            }
+            p.barrier();
+        }
+        for (d, sm) in ds.iter().zip(samp) { if sm.is_none() { k.mk_final(p, v(&d.parts), v(&d.tokens), depth - 1, d.nv)?; } }
+        p.barrier();
+        p.set_auto_barrier(true);
+        Ok(())
+    }
+
+    /// `context_multi` with the context projections of all drafters as one multi-row product (`st` staging rows).
+    pub fn context_batched(ds: &mut [&mut DSpark<'a>], st: &DStage, k: &mut Kernels, p: &Pass, sc: &Scratch, rows: &[(usize, usize)]) -> Result<(), String> {
+        if ds.is_empty() { return Ok(()); }
+        let tot: usize = rows.iter().map(|r| r.1).sum();
+        assert!(tot <= st.rows);
+        let mut offs = Vec::with_capacity(rows.len());
+        let mut acc = 0;
+        for &(_, n) in rows { offs.push(acc); acc += n; }
+        p.concurrent("ds_ctxb");
+        for (d, &(row0, n)) in ds.iter().zip(rows) {
+            assert!(n >= 1 && n <= ik::MAX_ROWS);
+            k.ds_mix(p, v(&sc.taps), v(&sc.fin), v(&d.alpha), v(&d.mixw), v(&d.mix), ik::PREFILL_ROWS, row0, n)?;
+        }
+        p.barrier();
+        // layer-major staging: mix rows of layer l of every drafter contiguous ([3][tot][H])
+        for ((d, &(_, n)), &o) in ds.iter().zip(rows).zip(&offs) {
+            for l in 0..LAYERS { k.copy8(p, View { buf: &d.mix, offset: l * n * H * 2 }, View { buf: &st.mix, offset: (l * tot + o) * H * 2 }, n * H * 2)?; }
+            k.copy8(p, View { buf: &d.mix, offset: (3 * n + n - 1) * H * 2 }, v(&d.rowsf), H * 2)?;
+        }
+        p.barrier();
+        let lay = &ds[0].layers;
+        for l in 0..LAYERS {
+            let x = View { buf: &st.mix, offset: l * tot * H * 2 };
+            dmm(k, p, &lay[l].kc.q(), tot, x, v(&st.ck))?;
+            dmm(k, p, &lay[l].vc.q(), tot, x, v(&st.cv))?;
+            p.barrier();
+            for ((d, &(_, n)), &o) in ds.iter().zip(rows).zip(&offs) {
+                k.ds_prep(p, View { buf: &st.ck, offset: o * 1024 * 2 }, Some(lay[l].k_norm_ctx), v(&d.ring_k[l]), 8, n, d.fed, true, RING, THETA)?;
+                k.ds_prep(p, View { buf: &st.cv, offset: o * 1024 * 2 }, None, v(&d.ring_v[l]), 8, n, d.fed, false, RING, THETA)?;
+            }
+            p.barrier();
+        }
+        for (d, &(_, n)) in ds.iter_mut().zip(rows) { d.fed += n; }
+        p.set_auto_barrier(true);
+        Ok(())
+    }
+
+    /// `draft_multi` with every row-independent step (norms, the three layers' projections and MLPs, the draft head) as
+    /// one multi-row product over the blocks of all drafters (`st` staging rows); RoPE prep, ring attention and the
+    /// Markov steps per drafter.
+    pub fn draft_batched(ds: &mut [&mut DSpark<'a>], st: &DStage, k: &mut Kernels, p: &Pass, model: &Model<'_>, anchors: &[u32], depth: usize,
+                         samp: &[Option<(f32, f32, usize, u32)>]) -> Result<(), String> {
+        assert!(depth >= 1 && depth < BLOCK);
+        let nb = ds.len();
+        if nb == 0 { return Ok(()); }
+        let r = nb * BLOCK;
+        assert!(r <= st.rows);
+        p.concurrent("ds_draftb");
+        for (i, (d, &a)) in ds.iter().zip(anchors).enumerate() {
+            unsafe { *(metal_rt::contents_ptr(&d.ids) as *mut u32) = a };
+            k.embed8(p, &model.embed, v(&d.ids), at(&st.xn, i * BLOCK, H), 1)?;
+            k.copy8(p, v(&d.zeros), v(&d.state), 256 * 2)?;
+        }
+        p.barrier();
+        let mask_embed = ds[0].mask_embed;
+        for i in 0..nb {
+            k.rmsnorm(p, at(&st.xn, i * BLOCK, H), model.embed_norm, at(&st.h, i * BLOCK, H), H, 1, ik::RMS_EPS)?;
+            for rr in 1..BLOCK { k.copy8(p, mask_embed, at(&st.h, i * BLOCK + rr, H), H * 2)?; }
+        }
+        p.barrier();
+        let lay = ds[0].layers.clone();
+        for dl in &lay {
+            k.rmsnorm(p, v(&st.h), dl.in_norm, v(&st.xn), H, r, ik::RMS_EPS)?;
+            p.barrier();
+            dmm(k, p, &dl.q.q(), r, v(&st.xn), v(&st.pq))?;
+            dmm(k, p, &dl.k.q(), r, v(&st.xn), v(&st.pk))?;
+            dmm(k, p, &dl.v.q(), r, v(&st.xn), v(&st.pv))?;
+            p.barrier();
+            for (i, d) in ds.iter().enumerate() {
+                k.ds_prep(p, at(&st.pq, i * BLOCK, 3072), Some(dl.q_norm), at(&st.q, i * BLOCK, 3072), 24, BLOCK, d.fed, true, 0, THETA)?;
+                k.ds_prep(p, at(&st.pk, i * BLOCK, 1024), Some(dl.k_norm), at(&st.bk, i * BLOCK, 1024), 8, BLOCK, d.fed, true, 0, THETA)?;
+            }
+            p.barrier();
+            let l = lay.iter().position(|x| std::ptr::eq(x, dl)).unwrap();
+            for (i, d) in ds.iter().enumerate() {
+                let nring = d.fed.min(WINDOW);
+                k.ds_attn(p, at(&st.q, i * BLOCK, 3072), v(&d.ring_k[l]), v(&d.ring_v[l]), at(&st.bk, i * BLOCK, 1024), at(&st.pv, i * BLOCK, 1024),
+                          v(&d.part), at(&st.att, i * BLOCK, 3072), nring, d.fed - nring, RING, NS)?;
+            }
+            p.barrier();
+            dmm(k, p, &dl.o.q(), r, v(&st.att), v(&st.o))?;
+            p.barrier();
+            k.ds_add(p, v(&st.h), v(&st.o), v(&st.h), r * H)?;
+            p.barrier();
+            k.rmsnorm(p, v(&st.h), dl.post_norm, v(&st.xn), H, r, ik::RMS_EPS)?;
+            p.barrier();
+            dmm(k, p, &dl.gate.q(), r, v(&st.xn), v(&st.g))?;
+            dmm(k, p, &dl.up.q(), r, v(&st.xn), v(&st.u))?;
+            p.barrier();
+            k.ds_silu_mul(p, v(&st.g), v(&st.u), v(&st.a), r * DI)?;
+            p.barrier();
+            dmm(k, p, &dl.down.q(), r, v(&st.a), v(&st.mlp))?;
+            p.barrier();
+            k.ds_add(p, v(&st.h), v(&st.mlp), v(&st.h), r * H)?;
+            p.barrier();
+        }
+        // mask rows 1..=depth of every block -> final norm (contiguous [nb][depth] rows) -> draft head over all of them
+        let norm = ds[0].norm;
+        for i in 0..nb { k.rmsnorm(p, at(&st.h, i * BLOCK + 1, H), norm, at(&st.dhid, i * depth, H), H, depth, ik::RMS_EPS)?; }
+        p.barrier();
+        let nv = ds[0].nv;
+        match &ds[0].head { Some(h) => dmm(k, p, &h.q(), nb * depth, v(&st.dhid), v(&st.dlog))?,
+                            None => dmm(k, p, &model.lm_head, nb * depth, v(&st.dhid), v(&st.dlog))? }
+        p.barrier();
+        for step in 0..depth {
+            for (i, ((d, &a), sm)) in ds.iter().zip(anchors).zip(samp).enumerate() {
+                k.mk_step(p, v(&d.state), d.w1, at(&st.dhid, i * depth, H), v(&d.rowsf), d.rnn_w, d.rnn_b, v(&d.parts), v(&d.tokens),
+                          v(&d.proj), v(&d.fold), View { buf: &st.dlog, offset: (i * depth + step) * nv * 2 },
+                          sm.map(|(t, tp, kk, seed)| (t, tp, kk, seed, v(&d.qlog), v(&d.cidx), v(&d.cval), v(&d.qid), v(&d.qp), v(&d.cid))),
+                          a, step, SOFTCAP, nv, d.vmap.as_ref().map(|b| v(b)))?;
+            }
+            p.barrier();
+        }
+        for (d, sm) in ds.iter().zip(samp) { if sm.is_none() { k.mk_final(p, v(&d.parts), v(&d.tokens), depth - 1, nv)?; } }
+        p.barrier();
+        p.set_auto_barrier(true);
+        Ok(())
     }
 
     pub fn reset(&mut self) { self.fed = 0; }

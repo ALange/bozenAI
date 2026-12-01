@@ -360,6 +360,8 @@ struct Inkling {
     feat_cache: Vec<(u64, metal_rt::Buffer, usize)>,
     /// prompt-prefix cache requested (chat / serve, after the warm-up): enabled at the next generation
     prefix_on: std::cell::Cell<bool>,
+    /// `serve --concurrency`: sequence slots on the batch kernel set
+    batch: Option<inkling2::batch::InkBatch>,
 }
 
 impl Engine for Inkling {
@@ -368,6 +370,24 @@ impl Engine for Inkling {
     }
     fn image_token(&self) -> Option<u32> { self.image_token }
     fn enable_prefix(&self) { self.prefix_on.set(true); }
+    fn enable_concurrency(&mut self, n: usize, cap: usize) -> Result<(), String> {
+        let ds = self.ds.as_ref().ok_or("--concurrency needs the DSpark drafter (mtp.safetensors)")?;
+        let mut b = inkling2::batch::InkBatch::new(&self.dev, ds, n, cap + 8)?;
+        if self.prefix_on.get() { b.prefix.enable(); }
+        // the single-user KV is not used while batching (admission prefills straight into the slots)
+        self.state = inkling2::State::new(&self.dev, 16)?;
+        self.batch = Some(b);
+        Ok(())
+    }
+    fn batch_slots(&self) -> usize { self.batch.as_ref().map_or(1, |b| b.slots()) }
+    fn batch_has_free(&self) -> bool { self.batch.as_ref().is_some_and(|b| b.has_free()) }
+    fn batch_active(&self) -> usize { self.batch.as_ref().map_or(0, |b| b.active()) }
+    fn batch_admit(&mut self, ids: &[u32], max_tokens: usize, sampling: Option<Sampling>) -> Result<(usize, Option<u32>, Vec<SlotOut>), String> {
+        self.batch.as_mut().ok_or("concurrency not enabled")?.admit(&self.model, &self.scratch, ids, max_tokens, sampling)
+    }
+    fn batch_step(&mut self) -> Result<Vec<SlotOut>, String> {
+        self.batch.as_mut().ok_or("concurrency not enabled")?.step(&self.model)
+    }
     /// Encode the images (feature cache by content hash), then generate with their rows placed at the prompt's image
     /// placeholders (after the embedding norm, per prefill chunk).
     fn generate_vision(&mut self, req: GenReq<'_>, images: &[crate::vision::VImage], emit: &mut dyn FnMut(u32)) -> Result<GenStats, String> {
@@ -506,7 +526,7 @@ pub fn load_for_generate(path: &Path, dev: &Device, ctx: usize, plain: Option<Sa
                 Some(inkling2::dspark::DSpark::load(store, &model, &mut kernels, dev)?)
             } else { None };
             let image_token = if inkling2::vit::Vit::available(&store.ck) { config::vision(path) } else { None };
-            Ok(Box::new(Inkling { model, kernels, scratch, state, dev: dev.clone(), ds, store, image_token, vit: None, feat_cache: Vec::new(), prefix_on: std::cell::Cell::new(false) }))
+            Ok(Box::new(Inkling { model, kernels, scratch, state, dev: dev.clone(), ds, store, image_token, vit: None, feat_cache: Vec::new(), prefix_on: std::cell::Cell::new(false), batch: None }))
         }
         _ => match config::arch(path) {
             Some((a, mt)) => Err(format!("{}: {mt}: {} — no engine for it", path.display(), a.label())),

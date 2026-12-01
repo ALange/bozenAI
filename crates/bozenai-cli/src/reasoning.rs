@@ -181,7 +181,62 @@ impl ChannelSplit {
 
 /// The reply splitter a prompt needs: Inkling channels, or the single `<think>` block of the Qwen templates.
 /// With `inline`, channel reasoning is wrapped in `<think>`...`</think>` inside the answer text.
-pub enum Splitter { Think(ThinkSplit), Chan { s: ChannelSplit, inline: bool, open: bool } }
+pub enum Splitter { Think(ThinkSplit), Chan { s: ChannelSplit, inline: bool, open: bool }, Xml { t: ThinkSplit, x: XmlTools } }
+
+/// Qwen tool calls in the answer: `<tool_call>..</tool_call>` blocks are held back from the content and collected as
+/// (name, `{"name":..,"args":{param: raw string}}`); the server types the values from the tool schemas.
+#[derive(Default)]
+pub struct XmlTools { pend: String, inside: bool, pub calls: Vec<(String, String)> }
+
+const TC_OPEN: &str = "<tool_call>";
+const TC_CLOSE: &str = "</tool_call>";
+
+impl XmlTools {
+    pub fn push(&mut self, piece: &str, mut emit: impl FnMut(&str)) {
+        self.pend.push_str(piece);
+        loop {
+            if self.inside {
+                let Some(i) = self.pend.find(TC_CLOSE) else { return };
+                let blk: String = self.pend.drain(..i + TC_CLOSE.len()).collect();
+                self.add(&blk);
+                self.inside = false;
+                continue;
+            }
+            if let Some(i) = self.pend.find(TC_OPEN) {
+                // text before the call (its trailing whitespace is the separator the template puts there)
+                let before = self.pend[..i].trim_end().to_string();
+                if !before.is_empty() { emit(&before); }
+                self.pend.drain(..i + TC_OPEN.len());
+                self.inside = true;
+                continue;
+            }
+            // hold back a possible start of the tag and trailing whitespace
+            let keep = (1..TC_OPEN.len()).rev().find(|&n| self.pend.ends_with(&TC_OPEN[..n])).unwrap_or(0);
+            let body = &self.pend[..self.pend.len() - keep];
+            let cut = body.trim_end().len();
+            if cut > 0 { let out = self.pend[..cut].to_string(); emit(&out); self.pend.drain(..cut); }
+            return;
+        }
+    }
+    fn add(&mut self, blk: &str) -> bool {
+        match crate::chat::parse_qwen_call(blk) {
+            Some((name, params)) => {
+                let args: serde_json::Map<String, serde_json::Value> = params.into_iter().map(|(k, v)| (k, serde_json::Value::String(v))).collect();
+                self.calls.push((name.clone(), serde_json::json!({"name": name, "args": args}).to_string()));
+                true
+            }
+            None => false,
+        }
+    }
+    pub fn finish(&mut self, mut emit: impl FnMut(&str)) {
+        let rest = std::mem::take(&mut self.pend);
+        if self.inside {
+            // cut off inside a call: keep it if it parses, else return the raw text
+            if !self.add(&rest) { emit(&format!("{TC_OPEN}{rest}")); }
+            self.inside = false;
+        } else if !rest.is_empty() { emit(&rest); }
+    }
+}
 
 impl Splitter {
     pub fn for_prompt(prompt: &str, inline: bool) -> Self {
@@ -191,14 +246,17 @@ impl Splitter {
     pub fn new(open: bool, chan: bool, inline: bool) -> Self {
         if chan { Self::Chan { s: ChannelSplit::new(), inline, open: false } } else { Self::Think(ThinkSplit::new(open)) }
     }
+    /// Collect Qwen `<tool_call>` XML from the answer (requests that declare tools; no effect on channel replies).
+    pub fn with_xml_tools(self) -> Self { match self { Self::Think(t) => Self::Xml { t, x: XmlTools::default() }, s => s } }
     pub fn channels(&self) -> bool { matches!(self, Self::Chan { .. }) }
-    pub fn token(&mut self, bytes: usize) { match self { Self::Think(t) => t.token(bytes), Self::Chan { s, .. } => s.token(bytes) } }
-    pub fn reasoning_tokens(&self) -> usize { match self { Self::Think(t) => t.reasoning_tokens, Self::Chan { s, .. } => s.reasoning_tokens } }
-    /// Tool calls of the reply (Inkling channels): (function name, JSON payload `{"name":..,"args":{..}}`).
-    pub fn tool_calls(&self) -> &[(String, String)] { match self { Self::Think(_) => &[], Self::Chan { s, .. } => &s.calls } }
+    pub fn token(&mut self, bytes: usize) { match self { Self::Think(t) | Self::Xml { t, .. } => t.token(bytes), Self::Chan { s, .. } => s.token(bytes) } }
+    pub fn reasoning_tokens(&self) -> usize { match self { Self::Think(t) | Self::Xml { t, .. } => t.reasoning_tokens, Self::Chan { s, .. } => s.reasoning_tokens } }
+    /// Tool calls of the reply: (function name, JSON payload `{"name":..,"args":{..}}`; Qwen XML args are raw strings).
+    pub fn tool_calls(&self) -> &[(String, String)] { match self { Self::Think(_) => &[], Self::Chan { s, .. } => &s.calls, Self::Xml { x, .. } => &x.calls } }
     pub fn push(&mut self, piece: &str, mut emit: impl FnMut(bool, &str)) {
         match self {
             Self::Think(t) => t.push(piece, emit),
+            Self::Xml { t, x } => t.push(piece, |r, txt| if r { emit(true, txt) } else { x.push(txt, |a| emit(false, a)) }),
             Self::Chan { s, inline: false, .. } => s.push(piece, emit),
             Self::Chan { s, inline: true, open } => s.push(piece, |r, t| {
                 if r && !*open { *open = true; emit(false, "<think>\n"); }
@@ -210,6 +268,10 @@ impl Splitter {
     pub fn finish(&mut self, truncated: bool, mut emit: impl FnMut(bool, &str)) {
         match self {
             Self::Think(t) => t.finish(truncated, emit),
+            Self::Xml { t, x } => {
+                t.finish(truncated, |r, txt| if r { emit(true, txt) } else { x.push(txt, |a| emit(false, a)) });
+                x.finish(|a| emit(false, a));
+            }
             Self::Chan { s, inline, open } => {
                 let (inl, op) = (*inline, open);
                 s.finish(|r, t| { if inl { emit(false, t) } else { emit(r, t) } });
@@ -229,6 +291,27 @@ mod tests {
         for part in parts { s.token(part.len()); s.push(part, &mut emit); }
         s.finish(truncated, &mut emit);
         (r,a,s.reasoning_tokens)
+    }
+    #[test]
+    fn qwen_xml_tools() {
+        let full = "Let me check.\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nKraków\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=f>\n</function>\n</tool_call>";
+        for i in 0..=full.len() {
+            if !full.is_char_boundary(i) { continue; }
+            let mut sp = Splitter::new(false, false, false).with_xml_tools();
+            let mut a = String::new();
+            for part in [&full[..i], &full[i..]] { sp.push(part, |r, t| { assert!(!r); a.push_str(t) }); }
+            sp.finish(false, |_, t| a.push_str(t));
+            assert_eq!(a, "Let me check.");
+            let c = sp.tool_calls();
+            assert_eq!(c.len(), 2, "split at {i}");
+            assert_eq!(c[0].1, r#"{"name":"get_weather","args":{"city":"Kraków"}}"#);
+            assert_eq!(c[1].0, "f");
+        }
+        let mut sp = Splitter::new(false, false, false).with_xml_tools();
+        let mut a = String::new();
+        sp.push("a < b <tool", |_, t| a.push_str(t)); sp.push("box>", |_, t| a.push_str(t)); sp.finish(false, |_, t| a.push_str(t));
+        assert_eq!(a, "a < b <toolbox>");
+        assert!(sp.tool_calls().is_empty());
     }
     #[test]
     fn every_boundary() {

@@ -92,6 +92,7 @@ Aggregate decode throughput of 1 / 2 / 4 / 8 clients sending code and prose prom
 |---|---|---|
 | Qwen3.8-Flash-Next | 148 / 177 / 207 / 226 tok/s | **172 / 185 / 248 / 282 tok/s** |
 | Qwen3.8-27B | 100 / 135 / 200 / 251 tok/s | **108 / 168 / 229 / 273 tok/s** |
+| Inkling-2-Mini | 117 / 115 / 178 / 260 tok/s | **125 / 178 / 243 / 294 tok/s** |
 
 ### Image requests (repeated image, new question each time)
 
@@ -110,7 +111,7 @@ Raw outputs, methodology and the chart generator are in [`bench/results/`](bench
 |---|---|---|---|---|
 | **Qwen3.8-Flash-Next** | `qwen4_exp`: 48-layer hybrid MoE (gated-delta-net + sparse attention, 512 experts, hyper-connections, MTP) | MLX affine 6-bit (`oQ6e-mtp`) or GGUF; auto-derived 4-bit sidecars | **up to 1M** (native 256k) | Main target, fastest; images; `--concurrency` |
 | **Qwen3.8-27B** | `qwen3_5`: dense, 48 gated-delta-net + 16 full-attention layers, MTP | MLX affine 4-bit (g64) or GGUF | 256k | Supported; images; `--concurrency` |
-| **Inkling-2-Mini** | `inkling2_loop`: 24-layer looped MoE (layers 6-17 run 3 times), 128 experts top-8, relative-band attention, nvfp4/mxfp8 experts, DSpark drafter | MLX oQ8 (8-bit affine trunk, native nvfp4/mxfp8 experts) | 1M | Supported; images ([docs/inkling2.md](docs/inkling2.md)) |
+| **Inkling-2-Mini** | `inkling2_loop`: 24-layer looped MoE (layers 6-17 run 3 times), 128 experts top-8, relative-band attention, nvfp4/mxfp8 experts, DSpark drafter | MLX oQ8 (8-bit affine trunk, native nvfp4/mxfp8 experts) | 1M | Supported; images; `--concurrency` ([docs/inkling2.md](docs/inkling2.md)) |
 
 Vision is detected from the checkpoint (`vision_config`): each model's vision tower (Qwen3-VL for the Qwen models,
 Inkling 2's own tower) runs on its own kernel set, image features are cached by content, and the prefix cache keys
@@ -221,8 +222,9 @@ print(r.choices[0].message.content)
 
 Supported request fields: `messages`, `max_tokens` / `max_completion_tokens`, `stream` (with usage in the final chunk),
 `temperature`, `top_p`, `top_k`, `seed`, `chat_template_kwargs.enable_thinking`, `reasoning_effort` (none / low /
-medium / high / xhigh), `tools` with `tool_calls` / `tool` messages in the history (Inkling-2-Mini; responses carry
-OpenAI `tool_calls` and `finish_reason: "tool_calls"`, also streamed), and images as `image_url` data URIs
+medium / high / xhigh), `tools` with `tool_calls` / `tool` messages in the history (all three models, rendered exactly
+as each checkpoint's chat template; responses carry OpenAI `tool_calls` with arguments typed from the tool's parameter
+schema and `finish_reason: "tool_calls"`, also streamed), and images as `image_url` data URIs
 (OpenAI style) or base64 `image` blocks (Anthropic style). Endpoints: `POST /v1/chat/completions`, `GET /v1/models`,
 `GET /` (dashboard), `GET /metrics`, `GET /metrics/stream`.
 
@@ -288,7 +290,8 @@ crates/
 - **Prefix cache** (all three models). Repeated system prompts, chat history and images are not re-processed.
 - **Concurrent requests.** `--concurrency N` switches to a separate batched kernel set (the single-user kernels are
   untouched): every active request's speculative rows go through one GPU pass, with per-request attention and state
-  updates running side by side.
+  updates running side by side. Inkling-2-Mini also drafts for all requests in one pass and keeps its sliding-window
+  layers' KV in 2,048-row rings (about 2.5 GB per 64k-token slot instead of 13 GB).
 - **Vision.** A from-scratch Qwen3-VL vision tower (exact port of the reference image resizing, 2-D rotary, M-RoPE
   positions for the language model) on its own kernel set.
 - **Inkling-2-Mini.** The looped architecture runs on its own kernel set: expert weights in nvfp4/mxfp8 decoded on the
@@ -315,9 +318,7 @@ Details: [`bench/results/2026-11-28-long-reasoning.md`](bench/results/2026-11-28
 ## Limitations
 
 - Three model families so far: Qwen3.8-Flash-Next, Qwen3.8-27B and Inkling-2-Mini.
-- Concurrent serving (`--concurrency`) is for Flash Next and 27B, and is text only; other models queue requests.
-- Tool calling (`tools` / `tool_calls`) is implemented for Inkling-2-Mini; the Qwen models answer requests that carry
-  `tools` with an error for now.
+- Concurrent serving (`--concurrency`) is text only; image requests need `serve` without it.
 - Tested on one machine (M5 Ultra, 256 GB).
 
 ## License

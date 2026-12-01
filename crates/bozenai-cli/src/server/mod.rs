@@ -55,7 +55,7 @@ struct Shared {
     /// image preprocessing of this model (None: text-only model)
     vcfg: Option<crate::vision::VisionCfg>,
     /// the chat template renders tool declarations / calls / results (Inkling 2)
-    tools_ok: bool,
+    tool_fmt: Option<crate::chat::ToolFmt>,
 }
 
 pub fn serve(a: &[String]) -> Result<(), String> {
@@ -87,8 +87,12 @@ pub fn serve(a: &[String]) -> Result<(), String> {
     let (tx, rx) = mpsc::channel::<Job>();
     let vcfg = engine.image_token().map(|_| crate::vision::VisionCfg::load(&model));
     if vcfg.is_some() { eprintln!("vision: image inputs accepted (image_url data URIs; the vision tower loads on the first image)"); }
-    let tools_ok = matches!(config::arch(&model), Some((config::Arch::Inkling2, _)));
-    let shared = Arc::new(Shared { tx, tk: tk.clone(), mname, def_max_tokens, def_temp, def_top_p, def_top_k, thinking, format, vcfg, tools_ok });
+    let tool_fmt = match config::arch(&model) {
+        Some((config::Arch::Inkling2, _)) => Some(crate::chat::ToolFmt::Inkling),
+        Some((config::Arch::Qwen | config::Arch::Qwen35, _)) => Some(crate::chat::ToolFmt::QwenXml),
+        _ => None,
+    };
+    let shared = Arc::new(Shared { tx, tk: tk.clone(), mname, def_max_tokens, def_temp, def_top_p, def_top_k, thinking, format, vcfg, tool_fmt });
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let Ok(s) = conn else { continue };
@@ -280,22 +284,28 @@ fn chat(mut s: TcpStream, sh: &Shared, body: &str) {
     let Ok(req) = serde_json::from_str::<serde_json::Value>(body) else { reply(&mut s, "400 Bad Request", "application/json", &err_json("invalid JSON")); return };
     let mut msgs: Vec<(String, String)> = Vec::new();
     let mut images: Vec<crate::vision::VImage> = Vec::new();
-    use crate::arch::inkling2::{CALL, REASON, SEP, TOOLS_ROLE};
-    // tool declarations (OpenAI `tools`): {description, name, parameters, type} with sorted keys, compact
-    if let Some(tools) = req["tools"].as_array().filter(|t| !t.is_empty()) {
-        if !sh.tools_ok { reply(&mut s, "400 Bad Request", "application/json", &err_json("tool calling is not supported for this model")); return; }
-        let specs: Vec<serde_json::Value> = tools.iter().map(|t| {
-            let f = if t["function"].is_object() { &t["function"] } else { t };
-            serde_json::json!({"description": f["description"].as_str().unwrap_or(""), "name": f["name"].as_str().unwrap_or(""),
-                               "parameters": if f["parameters"].is_object() { f["parameters"].clone() } else { serde_json::json!({}) },
-                               "type": t["type"].as_str().unwrap_or("function")})
-        }).collect();
+    use crate::chat::{sorted, ToolFmt, CALL, REASON, SEP, TOOLS_ROLE};
+    let tools_ok = sh.tool_fmt.is_some();
+    let req_tools: Vec<serde_json::Value> = req["tools"].as_array().cloned().unwrap_or_default();
+    if !req_tools.is_empty() {
+        let specs: Vec<serde_json::Value> = match sh.tool_fmt {
+            None => { reply(&mut s, "400 Bad Request", "application/json", &err_json("tool calling is not supported for this model")); return; }
+            // Inkling: {description, name, parameters, type}, keys sorted (rendered compact)
+            Some(ToolFmt::Inkling) => req_tools.iter().map(|t| {
+                let f = if t["function"].is_object() { &t["function"] } else { t };
+                sorted(&serde_json::json!({"description": f["description"].as_str().unwrap_or(""), "name": f["name"].as_str().unwrap_or(""),
+                                   "parameters": if f["parameters"].is_object() { f["parameters"].clone() } else { serde_json::json!({}) },
+                                   "type": t["type"].as_str().unwrap_or("function")}))
+            }).collect(),
+            // Qwen: each tool object as sent (key order kept; the template prints it with tojson)
+            Some(ToolFmt::QwenXml) => req_tools.clone(),
+        };
         msgs.push((TOOLS_ROLE.into(), serde_json::to_string(&specs).unwrap()));
     }
     let all_msgs = req["messages"].as_array().cloned().unwrap_or_default();
     for mm in all_msgs.iter().cloned() {
         let mut role = match mm["role"].as_str().unwrap_or("user") { "developer" => "system", r => r }.to_string();
-        if role == "tool" && sh.tools_ok {
+        if role == "tool" && tools_ok {
             // the tool's name: the message's own, or the assistant call it answers
             let name = mm["name"].as_str().map(str::to_string).or_else(|| {
                 let id = mm["tool_call_id"].as_str()?;
@@ -331,7 +341,7 @@ fn chat(mut s: TcpStream, sh: &Shared, body: &str) {
             _ => String::new(),
         };
         let mut content = content;
-        if role == "assistant" && sh.tools_ok {
+        if role == "assistant" && tools_ok {
             // prior assistant turns: reasoning first, then the text, then the calls (the template's order)
             if let Some(r) = mm["reasoning_content"].as_str().filter(|r| !r.is_empty()) { content = format!("{REASON}{r}{REASON}{content}"); }
             for tc in mm["tool_calls"].as_array().cloned().unwrap_or_default() {
@@ -343,6 +353,7 @@ fn chat(mut s: TcpStream, sh: &Shared, body: &str) {
                     v if v.is_object() => v.clone(),
                     _ => serde_json::json!({}),
                 };
+                let args = if sh.tool_fmt == Some(ToolFmt::Inkling) { sorted(&args) } else { args };
                 content.push(CALL); content.push_str(name); content.push(SEP); content.push_str(&serde_json::to_string(&args).unwrap()); content.push(CALL);
             }
         }
@@ -387,6 +398,8 @@ fn chat(mut s: TcpStream, sh: &Shared, body: &str) {
     let mut utf8 = tokenizer::Utf8Stream::default();
     let inline = sh.format == reasoning::Format::Inline;
     let mut splitter = reasoning::Splitter::new(open, chan, inline);
+    let xml_tools = sh.tool_fmt == Some(crate::chat::ToolFmt::QwenXml) && !req_tools.is_empty();
+    if xml_tools { splitter = splitter.with_xml_tools(); }
     let open = open || chan;
     let mut text = String::new();
     let mut thought = String::new();
@@ -417,10 +430,18 @@ fn chat(mut s: TcpStream, sh: &Shared, body: &str) {
     let n = stats.n;
     let mut fin = if n >= max_tokens { "length" } else { "stop" };
     splitter.finish(fin == "length", |r, t| { if !inline || chan { emit(r, t); } });
-    // tool calls (Inkling channels): payload {"name":..,"args":{..}} -> OpenAI function calls, arguments as a JSON string
+    // tool calls: payload {"name":..,"args":{..}} -> OpenAI function calls, arguments as a JSON string; Qwen XML values
+    // are raw strings, typed from the declared parameter schema
     let calls: Vec<serde_json::Value> = splitter.tool_calls().iter().enumerate().map(|(i, (hname, payload))| {
-        let v: serde_json::Value = serde_json::from_str(payload).unwrap_or(serde_json::Value::Null);
+        let mut v: serde_json::Value = serde_json::from_str(payload).unwrap_or(serde_json::Value::Null);
         let name = v["name"].as_str().map(str::to_string).unwrap_or_else(|| hname.clone());
+        if xml_tools {
+            let props = req_tools.iter().map(|t| if t["function"].is_object() { &t["function"] } else { t })
+                .find(|f| f["name"].as_str() == Some(&name)).map(|f| f["parameters"]["properties"].clone()).unwrap_or_default();
+            if let Some(m) = v["args"].as_object_mut() {
+                for (k, x) in m.iter_mut() { if let Some(raw) = x.as_str().map(str::to_string) { *x = crate::chat::convert_param(&raw, props.get(k.as_str())); } }
+            }
+        }
         let args = if v["args"].is_object() { serde_json::to_string(&v["args"]).unwrap() } else { payload.clone() };
         serde_json::json!({"index": i, "id": format!("call_{}_{i}", &id[id.len().saturating_sub(12)..]), "type": "function", "function": {"name": name, "arguments": args}})
     }).collect();

@@ -9,6 +9,7 @@
 pub mod dspark;
 pub mod vit;
 pub mod prefix;
+pub mod batch;
 
 use crate::engine::GenStats;
 use crate::{Sampler, Store};
@@ -186,7 +187,12 @@ pub struct Scratch {
 impl Scratch {
     pub fn new(dev: &Device, cap: usize) -> Result<Self, String> {
         // row capacity: the prefill chunk (decode / verify use the first <= MAX_ROWS rows)
-        const R: usize = ik::PREFILL_ROWS;
+        Self::new_rows(dev, cap, ik::PREFILL_ROWS, ik::MAX_ROWS)
+    }
+    /// `rows` forward rows, `lrows` rows of logits / picks / candidates (the batched verify: all slots' rows). The tap
+    /// area keeps its PREFILL_ROWS stride (the drafter reads it with that layout).
+    pub fn new_rows(dev: &Device, cap: usize, rows: usize, lrows: usize) -> Result<Self, String> {
+        #[allow(non_snake_case)] let R = rows;
         Ok(Self {
             ids: dev.alloc(R * 4)?,
             x: dev.alloc(R * H * 2)?, prelude: dev.alloc(R * H * 2)?, res: dev.alloc(R * H * 2)?,
@@ -200,7 +206,7 @@ impl Scratch {
             band: dev.alloc(R * 24 * EXTENT * 4)?, mask: dev.alloc((24 * (cap + 1) * 4).max(ik::MAX_ROWS * 24 * 512 * 130 * 4).max(R * 24 * 4 * 130 * 4))?,
             inds: dev.alloc(R * TOPK * 4)?, wts: dev.alloc(R * TOPK * 4)?, act: dev.alloc(R * TOPK * INTER * 2)?,
             route: dev.alloc(R * TOPK * H * 2)?, mlp_out: dev.alloc(R * H * 2)?,
-            logits: dev.alloc(ik::MAX_ROWS * VOCAB * 2)?, logits_sliced: dev.alloc(ik::MAX_ROWS * UNPADDED * 2)?, fin: dev.alloc(R * H * 2)?, taps: dev.alloc(3 * R * H * 2)?, picks: dev.alloc(ik::MAX_ROWS * 4)?, cidx: dev.alloc(ik::MAX_ROWS * 64 * 4)?, cval: dev.alloc(ik::MAX_ROWS * 64 * 4)?, convtmp: dev.alloc(4 * 3 * H * 4)?,
+            logits: dev.alloc(lrows * VOCAB * 2)?, logits_sliced: dev.alloc(lrows * UNPADDED * 2)?, fin: dev.alloc(R * H * 2)?, taps: dev.alloc(3 * ik::PREFILL_ROWS * H * 2)?, picks: dev.alloc(lrows * 4)?, cidx: dev.alloc(lrows * 64 * 4)?, cval: dev.alloc(lrows * 64 * 4)?, convtmp: dev.alloc(4 * 3 * H * 4)?,
             blocks: (0..BLOCKS).map(|_| dev.alloc(R * H * 2)).collect::<Result<_, _>>()?,
             msgs: dev.alloc(12 * 4 * R * H * 4)?,
             cap,
@@ -213,6 +219,9 @@ impl Scratch {
 
 /// Per-visit state: the KV rows appended so far and the four conv windows (k, v, attn, mlp).
 pub struct Visit { pub kc: Buffer, pub vc: Buffer, pub conv: Buffer, pub len: usize,
+                   /// KV row index mask: u32::MAX = linear cache of `cap` rows; RING - 1 = ring of the last RING rows
+                   /// (sliding-window visits of a `--concurrency` slot)
+                   pub kmask: u32,
                    /// conv state after each row of the last multi-row call ([MAX_ROWS][CONV_LEN]; rollback of rejected drafts)
                    pub snap: Buffer }
 
@@ -225,15 +234,34 @@ pub struct State { pub visits: Vec<Visit>, pub cap: usize,
 /// Conv-window byte offsets inside a visit's conv buffer (k, v, attn, mlp; each `kernel - 1` rows).
 const CONV_OFF: [usize; 4] = [0, 3 * 1024 * 4, 2 * 3 * 1024 * 4, 2 * 3 * 1024 * 4 + 3 * H * 4];
 pub const CONV_LEN: usize = 2 * 3 * 1024 * 4 + 2 * 3 * H * 4;
+/// Rows of a sliding-window visit's KV ring in a `--concurrency` slot: window (1024) + a prefill chunk (<= 1024) fit,
+/// and rejected verify rows never reach a key the window still needs.
+pub const KV_RING: usize = 2048;
+/// Largest prefill chunk into a ring state.
+pub const RING_CHUNK: usize = 1024;
 
 impl State {
     pub fn new(dev: &Device, cap: usize) -> Result<Self, String> {
         let visits = (0..VISITS).map(|_| -> Result<Visit, String> {
             Ok(Visit { kc: dev.alloc(cap * 1024 * 2)?, vc: dev.alloc(cap * 1024 * 2)?, conv: dev.alloc(CONV_LEN)?, len: 0,
-                       snap: dev.alloc(ik::MAX_ROWS * CONV_LEN)? })
+                       kmask: u32::MAX, snap: dev.alloc(ik::MAX_ROWS * CONV_LEN)? })
         }).collect::<Result<Vec<_>, _>>()?;
         Ok(Self { visits, cap, vis: None, prefix: prefix::PrefixCache::default(), key: None, boundary: None })
     }
+    /// A `--concurrency` slot: sliding-window visits keep a ring of the last `KV_RING` rows (the batch kernel set
+    /// addresses them modulo the ring), global visits `cap` rows.
+    pub fn new_ring(dev: &Device, cap: usize) -> Result<Self, String> {
+        let sched = schedule();
+        let visits = sched.iter().map(|&layer| -> Result<Visit, String> {
+            let (rows, kmask) = if is_sliding(layer) { (KV_RING.min(cap), (KV_RING - 1) as u32) } else { (cap, u32::MAX) };
+            Ok(Visit { kc: dev.alloc(rows * 1024 * 2)?, vc: dev.alloc(rows * 1024 * 2)?, conv: dev.alloc(CONV_LEN)?, len: 0,
+                       kmask: if rows < cap { kmask } else { u32::MAX }, snap: dev.alloc(ik::MAX_ROWS * CONV_LEN)? })
+        }).collect::<Result<Vec<_>, _>>()?;
+        Ok(Self { visits, cap, vis: None, prefix: prefix::PrefixCache::default(), key: None, boundary: None })
+    }
+    /// Bytes of KV / conv / snapshot memory.
+    pub fn bytes(&self) -> usize { self.visits.iter().map(|v| metal_rt::buffer_len(&v.kc) * 2 + CONV_LEN + metal_rt::buffer_len(&v.snap)).sum() }
+    fn ring(&self) -> bool { self.visits.iter().any(|v| v.kmask != u32::MAX) }
     /// Keep only the first `keep` rows of the last `t`-row forward: KV lengths and conv states (from the snapshots).
     pub fn rollback(&mut self, k: &mut Kernels, t: usize, keep: usize) -> Result<(), String> {
         if keep >= t { return Ok(()); }
@@ -567,6 +595,7 @@ impl<'a> Model<'a> {
         let sliding = is_sliding(idx);
         let boundary = idx % Q_GROUPS == 0;
         let (pos, kc, vc, conv, snap) = { let vs = &st.visits[visit]; (vs.len, vs.kc.clone(), vs.vc.clone(), vs.conv.clone(), vs.snap.clone()) };
+        k.kmask = st.visits[visit].kmask;
         let th = t * H;
         // ---- sublayer inputs: attention residual ([qrows][t][H] f32) or the partial itself (layer 0, bf16 [t][H]) ----
         let qrows = if sliding { 1 } else { 3 };
@@ -776,7 +805,7 @@ fn prefill<'a>(model: &Model<'a>, mut ds: Option<&mut dspark::DSpark<'a>>, k: &m
     crate::engine::LAST_CACHED.store(start, std::sync::atomic::Ordering::Relaxed);
     let keep_from = n.min(bnd.unwrap_or(n)).saturating_sub(1024);
     let (mut pos, mut last_rows) = (start, 1usize);
-    let chunk = prefill_chunk();
+    let chunk = if st.ring() { prefill_chunk().min(RING_CHUNK) } else { prefill_chunk() };
     while pos < n {
         let mut end = (pos + chunk).min(n);
         if let Some(b) = bnd { if pos < b && end > b { end = b; } }
@@ -961,10 +990,7 @@ pub fn generate_spec<'a>(model: &Model<'a>, ds: &mut dspark::DSpark<'a>, k: &mut
 /// Structured parts the server encodes into the (role, content) list for this template:
 /// a `("tools", <specs JSON>)` message (tool declarations), `("tool:NAME", ..)` tool results, and inside assistant
 /// content `REASON` .. `REASON` (reasoning_content, first) and `CALL` NAME `SEP` ARGS-JSON `CALL` blocks (tool_calls).
-pub const TOOLS_ROLE: &str = "tools";
-pub const REASON: char = '\u{E002}';
-pub const CALL: char = '\u{E001}';
-pub const SEP: char = '\u{E003}';
+pub use crate::chat::{CALL, REASON, SEP, TOOLS_ROLE};
 
 /// The checkpoint's chat template (chat_template.jinja): an optional `tool_declare` system block first, one thinking
 /// effort system message before the first non-system message, every part its own message (role marker + channel),
