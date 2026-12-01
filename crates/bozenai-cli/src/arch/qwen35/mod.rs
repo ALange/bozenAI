@@ -1,5 +1,8 @@
 //! Qwen3.8-27B (`qwen3_5` text model): 64 dense layers, 48 gated-delta-net + 16 full-attention, SwiGLU MLP, 4-bit g64 weights.
 pub mod attn;
+pub mod batch;
+pub mod prefix;
+pub mod vit;
 pub mod gdn;
 pub mod gguf;
 pub mod mlp;
@@ -55,7 +58,10 @@ pub fn linear(k: &mut Kernels, p: &kernels::Pass, w: &kernels::QWeight, t: usize
     });
     // speculative verify (2..31 rows): sweep knob for the short-tile GEMM. The grid must stay wide (small `bn`), which is
     // what the first attempt got wrong (bn=64 + bm=16 -> 272 threadgroups -> 2.5x slower than the matvec).
-    if t >= 2 && t < GEMM_MIN_T {
+    // the concurrency kernel set: batched verify rows (> 8) go to the tile GEMM like prefill (weights read once for all rows)
+    // (the vision set too: image requests prefill short text tails after a cached image prefix)
+    let gemm_min = if k.is_batch() || k.is_vision() { batch_gemm_min() } else { GEMM_MIN_T };
+    if t >= 2 && t < gemm_min {
         if let Some(cfg) = over("Q35_GEMM_SMALL") { return k.qgemm(p, cfg, w, t, x, y); }
         // tile-repacked native-int4 NAX kernel (oMLX's small-row design, `Kernels::pack_verify` copies): its cost is
         // flat in the row count (gate/up 60 us at 2..5 rows, 830 GB/s), so it wins from 4 rows on the big shapes and
@@ -84,7 +90,7 @@ pub fn linear(k: &mut Kernels, p: &kernels::Pass, w: &kernels::QWeight, t: usize
             return k.qverify(p, bm, bn, bk, splits, w, t, x, y);
         }
     }
-    if t >= GEMM_MIN_T {
+    if t >= gemm_min {
         if let Some(cfg) = over("Q35_GEMM") { return k.qgemm(p, cfg, w, t, x, y); }
         let bk = if w.k % 128 == 0 { 128 } else if w.k % 64 == 0 { 64 } else { 0 };
         // register-fragment NAX GEMM (MLX's qmm_t_nax_tgp design, `qmm_tgp`), 64x32x64 tile of 2x1 simdgroups with the
@@ -95,6 +101,16 @@ pub fn linear(k: &mut Kernels, p: &kernels::Pass, w: &kernels::QWeight, t: usize
             // full prefill chunks: a 128-row tile (4x1 simdgroups) halves the weight dequant per output row:
             // +2-3 % at 2048 rows (gate/up 3.24 -> 3.13 ms), 0.97-1.01x at 512-1024 rows -> only from 1536 rows
             if t >= 1536 && std::env::var("Q35_NO_QT128").is_err() { return k.qmm_tgp(p, 128, 32, 64, 4, 1, w, t, x, y); }
+            // batched decode rows: a 32-row tile of 2 simdgroups (Q35B_TILE=bm,wm overrides)
+            // (measured on the 27B: 32 x 2 is -11 % per round at 32 rows and -5 % at 16 vs the 64-row tile)
+            if (k.is_batch() || k.is_vision()) && t <= 32 {
+                let (bm, wm) = std::env::var("Q35B_TILE").ok().and_then(|v| { let a: Vec<usize> = v.split(',').filter_map(|x| x.parse().ok()).collect(); (a.len() == 2).then(|| (a[0], a[1])) }).unwrap_or((32, 2));
+                return k.qmm_tgp(p, bm, 32, 64, wm, 1, w, t, x, y);
+            }
+            // batched decode rows (<= 64): the staged NAX kernel when Q35B_DENSE=qverify (A/B)
+            if k.is_batch() && t <= 64 && w.n >= 512 && w.n % 64 == 0 && std::env::var("Q35B_DENSE").map(|v| v == "qverify").unwrap_or(false) {
+                return k.qverify(p, 64, 64, 64, 1, w, t, x, y);
+            }
             return k.qmm_tgp(p, 64, 32, 64, 2, 1, w, t, x, y);
         }
         // tuned on the 27B (a 6k-token sweep): 256x64x256 with 8 simdgroups; bk=128 costs 5 %, bn=128 costs 2x (the
@@ -118,6 +134,9 @@ pub fn linear(k: &mut Kernels, p: &kernels::Pass, w: &kernels::QWeight, t: usize
     k.qmv(p, w, t, x, y)
 }
 
+/// Rows from which the concurrency kernel set uses the tile GEMM (`Q35B_GEMM_MIN`, default 9; below it the multi-row matvecs).
+pub fn batch_gemm_min() -> usize { static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *V.get_or_init(|| std::env::var("Q35B_GEMM_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(9)) }
+
 /// Whether a `t`-row projection goes to the tile-repacked NAX kernel (if a packed copy exists). Q35_NO_QVNAX=1 disables,
 /// Q35_QVNAX_MIN_T=<n> moves the row threshold.
 pub fn qvnax_route(w: &kernels::QWeight, t: usize) -> bool {
@@ -130,6 +149,13 @@ pub fn qvnax_route(w: &kernels::QWeight, t: usize) -> bool {
 
 fn v(b: &Buffer) -> View<'_> { View::new(b) }
 
+thread_local! { static VIS: std::cell::RefCell<Option<std::rc::Rc<model::VisEmbed>>> = const { std::cell::RefCell::new(None) }; }
+/// Image features for the next `generate` call on this thread (consumed by it).
+pub fn set_vision(v: Option<std::rc::Rc<model::VisEmbed>>) { VIS.with(|c| *c.borrow_mut() = v); }
+thread_local! { static PC_KEY: std::cell::RefCell<Option<Vec<u32>>> = const { std::cell::RefCell::new(None) }; }
+/// Prefix-cache key of the next `generate` call (vision: image-aware); None = the token ids.
+pub fn set_prefix_key(k: Option<Vec<u32>>) { PC_KEY.with(|c| *c.borrow_mut() = k); }
+
 /// Plain greedy/sampled generation (no speculative decoding yet).
 pub fn generate(m: &model::Model, k: &mut Kernels, dev: &Device, sc: &model::Scratch,
                 ids: &[u32], max_tokens: usize, ctx: usize, sampler: &mut Sampler,
@@ -139,6 +165,7 @@ pub fn generate(m: &model::Model, k: &mut Kernels, dev: &Device, sc: &model::Scr
     // allocating the full context per request cost ~300 ms at --ctx 262144 (a 1k-token prompt: 1,241 vs 1,952 tok/s)
     let ctx = (ids.len() + max_tokens + 64).min(ctx).max(ids.len());
     let mut st = model::SeqState::new(dev, ctx)?;
+    st.vis = VIS.with(|c| c.borrow_mut().take());
     let t0 = Instant::now();
     let mut cur = 0u32;
     // speculation decided up front: its MTP head is primed with the prompt chunk by chunk during the prefill
@@ -152,14 +179,38 @@ pub fn generate(m: &model::Model, k: &mut Kernels, dev: &Device, sc: &model::Scr
         unsafe { std::ptr::copy_nonoverlapping(ids[1..].as_ptr(), metal_rt::contents_ptr(&b) as *mut u32, ids.len() - 1) };
         Some(b)
     } else { None };
-    for (i, c) in ids.chunks(chunk).enumerate() {
-        let last = (i + 1) * chunk >= ids.len();
-        cur = m.forward(k, c, sc, &mut st, None, last)?;
-        if let (Some(ms), Some(nb)) = (ms.as_mut(), next.as_ref()) {
-            spec::prime_mtp(mtp.unwrap(), k, m, sc, ms, View::new(nb), ids.len(), i * chunk, c.len())?;
+    // prompt-prefix cache (enabled by serve/chat): restore the longest cached prefix, prefill only the rest. Speculative
+    // requests only (the MTP head's cache is part of the entry).
+    let pc_key: Option<Vec<u32>> = PC_KEY.with(|c| c.borrow_mut().take());
+    let use_pc = prefix::enabled() && (ms.is_some() || !spec_on) && ids.len() > 1;
+    let key: Vec<u32> = pc_key.unwrap_or_else(|| ids.to_vec());
+    let (mut start, mut snaps): (usize, Vec<std::sync::Arc<prefix::StateSnap>>) = (0, vec![]);
+    if use_pc {
+        if let Some((ei, s, inh)) = prefix::lookup(&key) {
+            prefix::restore(ei, &s, &mut st, ms.as_mut().map(|m| &mut m.kv));
+            start = s.b; snaps = inh;
+            crate::engine::LAST_CACHED.store(start, std::sync::atomic::Ordering::Relaxed);
+            if std::env::var("BOZEN_TIMING").is_ok() { eprintln!("[prefix cache: reused {start} of {} prompt tokens]", ids.len()); }
         }
     }
+    // segment bounds from `start`; vision: an extra boundary right after the last image pad (before <|vision_end|>,
+    // whose successor — the new text — would fail the MTP next-token check of a boundary placed after it)
+    let mut bounds: Vec<(usize, usize)> = Vec::new();
+    let img_end = st.vis.as_ref().and_then(|v| v.abs.last()).map(|&l| l + 1).filter(|&b| use_pc && b > start && b < ids.len());
+    { let mut pos = start; while pos < ids.len() { let mut end = (pos + chunk).min(ids.len()); if let Some(b) = img_end { if b > pos && b < end { end = b; } } bounds.push((pos, end)); pos = end; } }
+    let t_pf0 = Instant::now();
+    if std::env::var("BOZEN_TIMING").is_ok() { eprintln!("[27b prefill setup (state alloc + cache restore) {:.1} ms, segments {:?}]", t0.elapsed().as_secs_f64() * 1e3, bounds); }
+    for &(pos, end) in &bounds {
+        let c = &ids[pos..end];
+        let last = end == ids.len();
+        cur = m.forward(k, c, sc, &mut st, None, last)?;
+        if let (Some(ms), Some(nb)) = (ms.as_mut(), next.as_ref()) {
+            spec::prime_mtp(mtp.unwrap(), k, m, sc, ms, View::new(nb), ids.len(), pos, c.len())?;
+        }
+        if use_pc { snaps.push(std::sync::Arc::new(prefix::snap_state(&st, end))); }
+    }
     if sampler.temp > 0.0 { cur = sampler.sample(metal_rt::read_bytes(&sc.logits, VOCAB * 2)); }
+    if std::env::var("BOZEN_TIMING").is_ok() { eprintln!("[27b prefill segments {:.1} ms]", t_pf0.elapsed().as_secs_f64() * 1e3); }
     let prefill = t0.elapsed();
     let (mut n_gen, mut n_round) = (0usize, 0usize);
     // greedy + MTP head: speculative rounds (exact: verification is the plain forward)
@@ -172,9 +223,15 @@ pub fn generate(m: &model::Model, k: &mut Kernels, dev: &Device, sc: &model::Scr
         // the prompt prefill above already filled `st` (and primed the MTP head); the spec loop continues from it
         let smp = (sampler.temp > 0.0).then_some(&mut *sampler);
         // the last prefill chunk starts here (its final-norm rows are what `sc.normed` still holds)
-        let last_start = (ids.len() - 1) / chunk * chunk;
+        let last_start = bounds.last().map(|b| b.0).unwrap_or(0);
+        // MTP cache copy for the prefix cache: taken now, the speculative loop consumes the head state
+        let mtp_host = if use_pc && ms.is_some() {
+            { let p = k.begin()?; p.finish()?; }   // the queue is serial: the MTP priming passes are done
+            Some(prefix::mtp_to_host(&ms.as_ref().unwrap().kv))
+        } else { None };
         let primed = if prime { ms.take() } else { None };
         let (n, r, pf, dec) = spec::spec_generate(m, mtp.unwrap(), k, dev, sc, &mut st, ids, cur, max_tokens, ctx, smp, primed, last_start, emit)?;
+        if let Some(mk) = mtp_host { prefix::insert(&key, cur, &st, mk, snaps); }
         return Ok(GenStats { n, rounds: r, prefill: prefill.as_secs_f64() + pf, decode: dec });
     }
     let t1 = Instant::now();

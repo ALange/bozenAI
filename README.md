@@ -18,8 +18,8 @@
 ---
 
 BozenAI is a complete LLM inference engine in a single Rust binary: its own safetensors loader, GPU runtime,
-quantized Metal kernels for the M5 tensor units, speculative decoding, tokenizer, chat templates, prefix cache and an
-OpenAI-compatible server. There is **no ML framework underneath**. No MLX, no PyTorch, no Python runtime, no
+quantized Metal kernels for the M5 tensor units, speculative decoding, tokenizer, chat templates, prefix cache, image
+input, batched serving of concurrent requests and an OpenAI-compatible server with a live dashboard. There is **no ML framework underneath**. No MLX, no PyTorch, no Python runtime, no
 llama.cpp/GGML, and no C or C++ code.
 
 <table>
@@ -28,6 +28,12 @@ llama.cpp/GGML, and no C or C++ code.
 <td align="center"><b>Qwen3.8-Flash-Next</b><br>prefill<br><h2>+6 to +69%</h2>at every length, 1k-256k</td>
 <td align="center"><b>Qwen3.8-27B</b><br>time to first token<br><h2>2.1x</h2>faster (67 vs 143 ms)</td>
 <td align="center"><b>Context</b><br>tested up to<br><h2>1M</h2>tokens (Flash Next)</td>
+</tr>
+<tr>
+<td align="center"><b>Inkling-2-Mini</b><br>generation<br><h2>+6 to +9%</h2>(143 / 124 tok/s)</td>
+<td align="center"><b>8 concurrent clients</b><br>aggregate throughput<br><h2>+25%</h2>(Flash Next, 282 tok/s)</td>
+<td align="center"><b>Image requests</b><br>time to first token<br><h2>2.4-5x</h2>faster (repeated image)</td>
+<td align="center"><b>Live dashboard</b><br>in <code>serve</code><br><h2>/</h2>tok/s, TTFT, memory, requests</td>
 </tr>
 </table>
 
@@ -62,6 +68,38 @@ BozenAI leads on generation speed (+11% code, +7% prose), time to first token (2
 prompts (from 64k on code, from 16k on prose). Our attention kernel is faster than MLX's at those lengths, but MLX's quantized matmul has a
 small edge.
 
+### Inkling-2-Mini (looped MoE, 8-bit trunk + nvfp4/mxfp8 experts, DSpark speculation)
+
+| | oMLX | **BozenAI** |
+|---|---|---|
+| generation, code / prose | 134.4 / 114.3 tok/s | **142.5 / 124.3 tok/s** |
+| time to first token (short prompts) | 155 / 169 ms | **88 / 85 ms** |
+| prefill 1k | 1,772 / 3,038 tok/s | **4,697 / 4,697 tok/s** |
+| prefill 16k | 5,633 / 5,682 | **5,769 / 5,774** |
+| prefill 64k | 4,910 / 4,977 | 4,907 / 4,916 (tie) |
+| decode at 16k | 109.9 / 110.7 | **124.3 / 111.7** |
+| decode at 64k | 98.1 / 98.6 | 97.4 / **102.2** |
+
+Both use the checkpoint's own DSpark block drafter (oMLX's settings: adaptive depth up to 5). Details:
+[`bench/results/2026-12-01-inkling2.md`](bench/results/2026-12-01-inkling2.md), design notes in
+[`docs/inkling2.md`](docs/inkling2.md).
+
+### Concurrent clients (`serve --concurrency 8` vs oMLX with `max_concurrent_requests = 8`)
+
+Aggregate decode throughput of 1 / 2 / 4 / 8 clients sending code and prose prompts at the same time:
+
+| | oMLX | **BozenAI** |
+|---|---|---|
+| Qwen3.8-Flash-Next | 148 / 177 / 207 / 226 tok/s | **172 / 185 / 248 / 282 tok/s** |
+| Qwen3.8-27B | 100 / 135 / 200 / 251 tok/s | **108 / 168 / 229 / 273 tok/s** |
+
+### Image requests (repeated image, new question each time)
+
+| | oMLX TTFT (small / medium / large image) | **BozenAI TTFT** | decode oMLX / **BozenAI** |
+|---|---|---|---|
+| Qwen3.8-Flash-Next | 253 / 163 / 720 ms | **107 / 119 / 159 ms** | 126-149 / **158-166 tok/s** |
+| Qwen3.8-27B | 316 / 242 / 747 ms | **74 / 88 / 145 ms** | 83-92 / **93-108 tok/s** |
+
 Raw outputs, methodology and the chart generator are in [`bench/results/`](bench/results) and
 [`bench/make_h2h_chart.py`](bench/make_h2h_chart.py). Run-to-run variation on long runs is up to ~10% (thermal state).
 
@@ -69,8 +107,12 @@ Raw outputs, methodology and the chart generator are in [`bench/results/`](bench
 
 | Model | Architecture (`model_type`) | Weights | Context | Status |
 |---|---|---|---|---|
-| **Qwen3.8-Flash-Next** | `qwen4_exp`: 48-layer hybrid MoE (gated-delta-net + sparse attention, 512 experts, hyper-connections, MTP) | MLX affine 6-bit (`oQ6e-mtp`) or GGUF; auto-derived 4-bit sidecars | **up to 1M** (native 256k) | Main target, fastest |
-| **Qwen3.8-27B** | `qwen3_5`: dense, 48 gated-delta-net + 16 full-attention layers, MTP | MLX affine 4-bit (g64) or GGUF | 256k | Supported |
+| **Qwen3.8-Flash-Next** | `qwen4_exp`: 48-layer hybrid MoE (gated-delta-net + sparse attention, 512 experts, hyper-connections, MTP) | MLX affine 6-bit (`oQ6e-mtp`) or GGUF; auto-derived 4-bit sidecars | **up to 1M** (native 256k) | Main target, fastest; images; `--concurrency` |
+| **Qwen3.8-27B** | `qwen3_5`: dense, 48 gated-delta-net + 16 full-attention layers, MTP | MLX affine 4-bit (g64) or GGUF | 256k | Supported; images; `--concurrency` |
+| **Inkling-2-Mini** | `inkling2_loop`: 24-layer looped MoE (layers 6-17 run 3 times), 128 experts top-8, relative-band attention, nvfp4/mxfp8 experts, DSpark drafter | MLX oQ8 (8-bit affine trunk, native nvfp4/mxfp8 experts) | 1M | Supported (text; [docs/inkling2.md](docs/inkling2.md)) |
+
+Vision is detected from the checkpoint (`vision_config`): the Qwen3-VL vision tower runs on its own kernel set, image
+features are cached by content, and the prefix cache keys images by content so a repeated image is never re-encoded.
 
 The architecture is detected from `config.json`. A checkpoint without a matching kernel set is reported and refused,
 never run incorrectly. Each architecture has its own complete set of Metal kernels, tuned for its shapes.
@@ -99,7 +141,7 @@ bozenai models                                                  # lists .gguf fi
 
 ## Built from scratch
 
-- **Pure Rust + Metal Shading Language.** About 11k lines of Rust and 8k lines of hand-written Metal kernels; shaders
+- **Pure Rust + Metal Shading Language.** About 20k lines of Rust and 30k lines of hand-written Metal kernels; shaders
   compile at runtime, so no Xcode is needed.
 - **No ML framework, no runtime dependencies.** No MLX, PyTorch, Python, llama.cpp/GGML or C++. The only crates are
   thin system bindings and parsing: `objc2` / `objc2-metal` (Metal API), `libc` and `memmap2` (zero-copy weight
@@ -145,6 +187,7 @@ bozenai chat                                   # interactive; /reset clears the 
 bozenai chat "Explain MoE routing"             # one-shot: answer on stdout, timing on stderr
 bozenai chat --model Qwen3.8-27B "Hi"          # pick a model by part of its name
 cat report.md | bozenai chat --no-think        # prompt from stdin
+bozenai chat --image photo.jpg "What is in this picture?"   # vision models (Qwen3.8-Flash-Next / 27B)
 ```
 
 ### OpenAI-compatible server
@@ -152,7 +195,12 @@ cat report.md | bozenai chat --no-think        # prompt from stdin
 ```sh
 bozenai serve                                  # http://127.0.0.1:8080/v1, 524,288-token context
 bozenai serve --port 8000 --ctx 1048576 --think
+bozenai serve --concurrency 8                  # up to 8 requests decoded together (65,536-token context per request)
 ```
+
+Open `http://127.0.0.1:8080/` for the **live dashboard**: decode and prefill tok/s, time to first token, active and
+queued requests, prefix-cache hits, memory and the recent request log, updated every second (JSON at `/metrics`,
+server-sent events at `/metrics/stream`).
 
 ```sh
 curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
@@ -170,8 +218,9 @@ print(r.choices[0].message.content)
 ```
 
 Supported request fields: `messages`, `max_tokens` / `max_completion_tokens`, `stream` (with usage in the final chunk),
-`temperature`, `top_p`, `top_k`, `seed`, `chat_template_kwargs.enable_thinking`. Endpoints: `POST /v1/chat/completions`
-and `GET /v1/models`.
+`temperature`, `top_p`, `top_k`, `seed`, `chat_template_kwargs.enable_thinking`, and images as `image_url` data URIs
+(OpenAI style) or base64 `image` blocks (Anthropic style). Endpoints: `POST /v1/chat/completions`, `GET /v1/models`,
+`GET /` (dashboard), `GET /metrics`, `GET /metrics/stream`.
 
 ### Benchmark
 
@@ -179,6 +228,8 @@ and `GET /v1/models`.
 bozenai benchmark                              # code + prose generation, then prefill/decode at long contexts
 bozenai benchmark --ctx 4096,65536,262144 --reps 1
 bozenai benchmark --url http://127.0.0.1:8000 --api-key KEY --model NAME   # same workload against another server
+bozenai benchmark --url http://127.0.0.1:8080 --clients 1,2,4,8             # concurrent clients
+bozenai benchmark --url http://127.0.0.1:8080 --image bench/vision_small.png,bench/vision_large.jpg   # image requests
 bench/bench_omlx_isolated.sh <model-dir-name> --reps 1 --ctx 1024,16384,65536   # oMLX alone on a private port
 python3 bench/make_h2h_chart.py bozenai.txt omlx.txt chart.html 2026-11-30 "Model name"   # the charts above
 ```
@@ -230,7 +281,16 @@ crates/
   256k.
 - **Pipelined prefill.** Prefill runs in chunks; the CPU prepares the next chunk while the GPU runs the current one.
   The gated-delta-net recurrence uses a software-pipelined kernel.
-- **Prefix cache** (Flash Next). Repeated system prompts and chat history are not re-processed (24 GB by default).
+- **Prefix cache** (Flash Next, 27B). Repeated system prompts, chat history and images are not re-processed (24 GB by
+  default).
+- **Concurrent requests.** `--concurrency N` switches to a separate batched kernel set (the single-user kernels are
+  untouched): every active request's speculative rows go through one GPU pass, with per-request attention and state
+  updates running side by side.
+- **Vision.** A from-scratch Qwen3-VL vision tower (exact port of the reference image resizing, 2-D rotary, M-RoPE
+  positions for the language model) on its own kernel set.
+- **Inkling-2-Mini.** The looped architecture runs on its own kernel set: expert weights in nvfp4/mxfp8 decoded on the
+  fly, the checkpoint's DSpark block drafter for speculative decoding (exact acceptance, adaptive depth), and prefill
+  on the tensor units (grouped expert GEMMs, register-resident flash attention with the model's relative-band scoring).
 
 **Correctness is tested, not assumed.** Every layer and every end-to-end output is checked against the reference
 implementation (MLX / mlx-vlm, used only as a test oracle). Greedy outputs are token-identical to the reference on the
@@ -251,9 +311,9 @@ Details: [`bench/results/2026-11-28-long-reasoning.md`](bench/results/2026-11-28
 
 ## Limitations
 
-- Two model families so far: Qwen3.8-Flash-Next and Qwen3.8-27B.
-- One request at a time (no continuous batching yet).
-- Text only (vision towers in the checkpoints are ignored).
+- Three model families so far: Qwen3.8-Flash-Next, Qwen3.8-27B and Inkling-2-Mini.
+- Concurrent serving (`--concurrency`) is for Flash Next and 27B, and is text only; other models queue requests.
+- Images: Qwen3.8-Flash-Next and 27B; Inkling-2-Mini's vision tower is not supported yet.
 - Tested on one machine (M5 Ultra, 256 GB).
 
 ## License

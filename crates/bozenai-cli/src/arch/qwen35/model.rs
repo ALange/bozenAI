@@ -28,7 +28,11 @@ impl Scratch {
 /// Rows in one speculative verify round: 1 committed token + up to 4 drafts.
 pub const VERIFY_ROWS: usize = 5;
 
-pub struct SeqState { pub gdn: Vec<GdnState>, pub kv: Vec<KvCache> }
+/// Image features of a vision request: `feats` [rows, H] bf16 replace the embeddings of the prompt tokens at the sorted
+/// absolute indices `abs` (`pos` = the same as u32 on the GPU).
+pub struct VisEmbed { pub feats: Buffer, pub pos: Buffer, pub abs: Vec<usize> }
+
+pub struct SeqState { pub gdn: Vec<GdnState>, pub kv: Vec<KvCache>, pub vis: Option<std::rc::Rc<VisEmbed>> }
 impl SeqState {
     /// Snapshot the stateful layers after each of the first `n` rows of the next forward (speculative rollback).
     pub fn set_save_mid(&mut self, n: usize) { for g in &mut self.gdn { g.save_mid = n > 0; g.nmid = n; } }
@@ -48,9 +52,9 @@ impl SeqState {
         let n_gdn = (0..LAYERS).filter(|l| !is_attn(*l)).count();
         let n_kv = (0..LAYERS).filter(|l| is_attn(*l)).count();
         Ok(Self { gdn: (0..n_gdn).map(|_| GdnState::new(dev)).collect::<Result<_, _>>()?,
-                  kv: (0..n_kv).map(|_| KvCache::new(dev, cap)).collect::<Result<_, _>>()? })
+                  kv: (0..n_kv).map(|_| KvCache::new(dev, cap)).collect::<Result<_, _>>()?, vis: None })
     }
-    pub fn reset(&mut self) { for g in &mut self.gdn { g.reset(); g.cur = 0; g.save_mid = false; } for c in &mut self.kv { c.reset(); } }
+    pub fn reset(&mut self) { for g in &mut self.gdn { g.reset(); g.cur = 0; g.save_mid = false; } for c in &mut self.kv { c.reset(); } self.vis = None; }
 }
 
 impl<'a> Model<'a> {
@@ -193,6 +197,11 @@ impl<'a> Model<'a> {
         unsafe { std::ptr::copy_nonoverlapping(tokens.as_ptr(), metal_rt::contents_ptr(&sc.ids) as *mut u32, t) };
         let p = k.begin()?;
         k.embed(&p, t, H, &self.embed, v(&sc.ids), v(&sc.hidden))?;
+        if let Some(vis) = st.vis.as_ref() {   // vision request: image features replace this chunk's pad embeddings
+            let pos0 = st.kv[0].len;
+            let (lo, hi) = (vis.abs.partition_point(|&a| a < pos0), vis.abs.partition_point(|&a| a < pos0 + t));
+            if hi > lo { k.vision_scatter(&p, hi - lo, H, pos0, View { buf: &vis.feats, offset: lo * H * 2 }, View { buf: &vis.pos, offset: lo * 4 }, v(&sc.hidden))?; }
+        }
         let mut pass = Some(p);
         for li in 0..LAYERS {
             let p = match pass.take() { Some(p) => p, None => k.begin()? };

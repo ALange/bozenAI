@@ -2,6 +2,8 @@ mod arch;
 mod engine;
 mod gguf_convert;
 mod reasoning;
+mod server;
+mod vision;
 use arch::qwen35;
 use arch::qwen4_exp::decode::{set_sampling, spec_generate};
 use arch::qwen4_exp::{attn, gdn, hc, model, moe, mtp, ple, spec};
@@ -305,6 +307,9 @@ fn qverify_unit() -> Result<(), String> {
 }
 
 fn compare(label: &str, got: &[f32], want: &[f32], tol: f64) -> bool {
+    if let Some(i) = got.iter().zip(want).position(|(g, w)| g.is_nan() != w.is_nan()) {
+        println!("  {label}: NaN mismatch at {i}: got {} want {} (NaNs: got {}, want {})", got[i], want[i], got.iter().filter(|x| x.is_nan()).count(), want.iter().filter(|x| x.is_nan()).count());
+    }
     let (mut maxabs, mut maxref, mut se, mut sr) = (0f32, 0f32, 0f64, 0f64);
     for (g, w) in got.iter().zip(want) {
         maxabs = maxabs.max((g - w).abs()); maxref = maxref.max(w.abs());
@@ -1357,11 +1362,53 @@ fn apply_requant_env(st: &mut Store, dev: &metal_rt::Device, model: &Path) {
     if !st.w_over.is_empty() { if let Err(e) = st.rebuild_regions(dev) { eprintln!("[region buffers failed: {e}]"); } }
 }
 
+/// Copy the packed tensors selected by `pick` into 16-byte-aligned buffers (served through `w_over`), so kernels can use
+/// vector loads (safetensors places tensors at arbitrary byte offsets). Parallel copy, ~1 GB per buffer. Returns the count.
+fn align_tensors(st: &mut Store, dev: &metal_rt::Device, pick: &dyn Fn(&str) -> bool) -> Result<usize, String> {
+    let mut ts: Vec<&weights::TensorInfo> = st.ck.tensors.values().filter(|t| t.dtype == weights::DType::U32 && pick(&t.name) && !st.w_over.contains_key(&t.name)).collect();
+    ts.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut groups: Vec<Vec<(&weights::TensorInfo, usize)>> = vec![];
+    let mut cur: Vec<(&weights::TensorInfo, usize)> = vec![]; let mut off = 0usize;
+    for t in ts {
+        if off > 0 && off + t.nbytes > (1usize << 30) { groups.push(std::mem::take(&mut cur)); off = 0; }
+        cur.push((t, off)); off += t.nbytes.div_ceil(256) * 256;
+    }
+    if !cur.is_empty() { groups.push(cur); }
+    let mut n = 0;
+    for g in groups {
+        let len = g.iter().map(|(t, o)| o + t.nbytes.div_ceil(256) * 256).max().unwrap_or(0);
+        let buf = dev.alloc(len)?;
+        let dst = metal_rt::contents_ptr(&buf) as usize;
+        let jobs: Vec<(usize, usize, usize)> = g.iter().flat_map(|(t, o)| {
+            let src = st.ck.bytes(t).as_ptr() as usize; let nb = t.nbytes; let step = 64 << 20;
+            (0..nb).step_by(step).map(move |a| (src + a, dst + o + a, step.min(nb - a)))
+        }).collect();
+        std::thread::scope(|sc| {
+            let per = jobs.len().div_ceil(12).max(1);
+            for ch in jobs.chunks(per) {
+                sc.spawn(move || for &(s, d, l) in ch { unsafe { std::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, l) } });
+            }
+        });
+        let bi = st.sbufs.len(); st.sbufs.push(buf);
+        for (t, o) in g { st.w_over.insert(t.name.clone(), (bi, o)); n += 1; }
+    }
+    Ok(n)
+}
+
 fn open_model(model: &Path, dev: &metal_rt::Device) -> Result<Store, String> {
     let t0 = Instant::now();
     let mut st = Store::open(model, dev, &|n| !n.contains("ngram_embedding") && !n.starts_with("vision_tower"))?;
     eprintln!("store opened in {:.2?} (aux arena {:.2} GB)", t0.elapsed(), metal_rt::buffer_len(&st.aux) as f64 / 1e9);
     apply_requant_env(&mut st, dev, model);
+    if matches!(config::arch(model), Some((config::Arch::Inkling2, _))) && std::env::var("BOZEN_INK_NO_ALIGN").is_err() {
+        let t1 = Instant::now();
+        // every packed weight (experts, 8-bit trunk, embedding, lm_head): the kernels' word loads need no funnel shift
+        // (BOZEN_INK_ALIGN_EXPERTS=1: experts only)
+        let all = std::env::var("BOZEN_INK_ALIGN_EXPERTS").is_err();
+        let n = align_tensors(&mut st, dev, &|n| (n.contains(".mlp.experts.") || (all && !n.starts_with("vision_tower"))) && n.ends_with(".weight"))?;
+        if n > 0 { st.rebuild_regions(dev)?; }
+        eprintln!("[aligned {n} weight tensors in {:.1?}]", t1.elapsed());
+    }
     if std::env::var("BOZEN_PREFAULT_PLE").is_ok() { prefault_ple(&st); }
     if std::env::var("BOZEN_NO_RESIDENT").is_err() {
         let t1 = Instant::now();
@@ -2800,127 +2847,6 @@ fn pf_det(model: PathBuf, golden: PathBuf) -> Result<(), String> {
 
 
 
-/// Minimal OpenAI-compatible server (one request at a time, localhost only): GET /v1/models, POST /v1/chat/completions (stream or not).
-/// Greedy decoding with MTP speculation (temperature is ignored); the prefix cache makes repeated conversation prefixes nearly free.
-fn serve(a: &[String]) -> Result<(), String> {
-    use std::io::{Read, Write};
-    let model = config::resolve_model(a)?;
-    let port: u16 = config::opt_parse(a, "--port", "serve", "port", 8080)?;
-    let host: String = config::opt(a, "--host", "serve", "host").unwrap_or("127.0.0.1".into());
-    let ctx: usize = config::opt_parse(a, "--ctx", "serve", "ctx", 524288)?;
-    let def_max_tokens: usize = config::opt_parse(a, "--max-tokens", "serve", "max_tokens", 1024)?;
-    let thinking = config::flag(a, "--think", "--no-think", "serve", "thinking", false);
-    let format = reasoning::Format::parse(&config::opt(a, "--reasoning-format", "serve", "reasoning_format").unwrap_or_else(|| "separate".into()))?;
-    // request defaults (OpenAI fields override them per request)
-    let so = sampling_opts(a, "serve")?;
-    let (def_temp, def_top_p, def_top_k) = (so.0, so.1, so.2 as u32);
-    let dev = metal_rt::Device::new()?;
-    let tk = tokenizer::Tokenizer::load(&model)?;
-    let mname = model.file_name().and_then(|x| x.to_str()).unwrap_or("bozenai").to_string();
-    let mut engine = engine::load(&model, &dev, ctx)?;
-    engine.warmup(&tk, ctx, thinking, tokenizer::Effort::Xhigh, true)?;
-    engine.enable_prefix();
-    let listener = std::net::TcpListener::bind((host.as_str(), port)).map_err(|e| format!("bind {host}:{port}: {e}"))?;
-    eprintln!("listening on http://{host}:{port}/v1  (model {mname}, ctx {ctx}, thinking {}, defaults: temperature {def_temp}, top_p {def_top_p}, top_k {def_top_k})", if thinking { "on" } else { "off" });
-    let reply = |s: &mut std::net::TcpStream, code: &str, ctype: &str, body: &str| { let _ = write!(s, "HTTP/1.1 {code}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()); };
-    for conn in listener.incoming() {
-        let Ok(mut s) = conn else { continue };
-        // read headers + body
-        let mut buf: Vec<u8> = Vec::new(); let mut tmp = [0u8; 8192];
-        let hdr_end = loop {
-            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break i + 4; }
-            match s.read(&mut tmp) { Ok(0) | Err(_) => break 0, Ok(n) => buf.extend_from_slice(&tmp[..n]) }
-            if buf.len() > 1 << 20 { break 0; }
-        };
-        if hdr_end == 0 { continue; }
-        let head = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
-        let mut lines = head.lines();
-        let first = lines.next().unwrap_or("").to_string();
-        let clen: usize = lines.filter_map(|l| { let (n, v) = l.split_once(':')?; if n.eq_ignore_ascii_case("content-length") { v.trim().parse().ok() } else { None } }).next().unwrap_or(0);
-        while buf.len() < hdr_end + clen { match s.read(&mut tmp) { Ok(0) | Err(_) => break, Ok(n) => buf.extend_from_slice(&tmp[..n]) } }
-        let body = String::from_utf8_lossy(&buf[hdr_end..]).to_string();
-        let mut parts = first.split_whitespace();
-        let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-        if method == "GET" && path.starts_with("/v1/models") {
-            reply(&mut s, "200 OK", "application/json", &format!("{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"owned_by\":\"bozenai\"}}]}}", serde_json::Value::String(mname.clone())));
-            continue;
-        }
-        if !(method == "POST" && path.starts_with("/v1/chat/completions")) { reply(&mut s, "404 Not Found", "application/json", "{\"error\":{\"message\":\"not found\"}}"); continue; }
-        let Ok(req) = serde_json::from_str::<serde_json::Value>(&body) else { reply(&mut s, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"invalid JSON\"}}"); continue };
-        let mut msgs: Vec<(String, String)> = Vec::new();
-        for mm in req["messages"].as_array().cloned().unwrap_or_default() {
-            let role = match mm["role"].as_str().unwrap_or("user") { "developer" => "system", r => r }.to_string();
-            let content = match &mm["content"] { serde_json::Value::String(t) => t.clone(),
-                serde_json::Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join(""), _ => String::new() };
-            msgs.push((role, content));
-        }
-        if msgs.is_empty() { reply(&mut s, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"messages required\"}}"); continue; }
-        let max_tokens = req["max_completion_tokens"].as_u64().or(req["max_tokens"].as_u64()).unwrap_or(def_max_tokens as u64) as usize;
-        let stream = req["stream"].as_bool().unwrap_or(false);
-        let temp = req["temperature"].as_f64().unwrap_or(def_temp as f64) as f32;
-        let top_p = req["top_p"].as_f64().unwrap_or(def_top_p as f64) as f32;
-        let top_k = req["top_k"].as_u64().map(|x| x as u32).unwrap_or(def_top_k);
-        let seed = req["seed"].as_u64().map(|x| x as u32).unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(1));
-        let sampling = if temp > 0.0 && top_k != 1 { Some((temp, top_p.clamp(0.0, 1.0), if top_k == 0 { 64 } else { top_k.min(64) }, seed)) } else { None };
-        let refs: Vec<(&str, &str)> = msgs.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect();
-        let think = req["chat_template_kwargs"]["enable_thinking"].as_bool().or(req["enable_thinking"].as_bool()).unwrap_or(thinking);
-        let prompt = engine.render(&refs, think, tokenizer::Effort::Xhigh);
-        let open = reasoning::prompt_opens_thinking(&prompt);
-        let ids = tk.encode(&prompt);
-        if ids.len() + max_tokens + 64 > ctx { reply(&mut s, "400 Bad Request", "application/json", &format!("{{\"error\":{{\"message\":\"prompt of {} tokens plus max_tokens exceeds the context of {ctx}\"}}}}", ids.len())); continue; }
-        let id = format!("chatcmpl-{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-        let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let chunk = |delta: serde_json::Value, fin: serde_json::Value| serde_json::json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": mname, "choices": [{"index": 0, "delta": delta, "finish_reason": fin}]});
-        if stream { let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"); let _ = write!(s, "data: {}\n\n", chunk(serde_json::json!({"role": "assistant", "content": ""}), serde_json::Value::Null)); }
-        let mut utf8 = tokenizer::Utf8Stream::default();
-        let mut splitter = reasoning::ThinkSplit::new(open);
-        let mut text = String::new();
-        let mut thought = String::new();
-        let mut emit = |reason: bool, piece: &str| {
-            if stream {
-                let delta = if reason { serde_json::json!({"reasoning_content": piece}) } else { serde_json::json!({"content": piece}) };
-                let _ = write!(s, "data: {}\n\n", chunk(delta, serde_json::Value::Null));
-                let _ = s.flush();
-            } else if reason { thought.push_str(piece); } else { text.push_str(piece); }
-        };
-        let inline = format == reasoning::Format::Inline;
-        if inline && open { emit(false, "<think>\n"); }
-        let res = engine.generate(engine::GenReq { ids: &ids, max_tokens, ctx, sampling }, &mut |tid| {
-            let bytes = tk.token_bytes(tid);
-            splitter.token(bytes.len());
-            utf8.push(&bytes, |piece| {
-                if inline { emit(false, piece); }
-                splitter.push(piece, |r, t| { if !inline { emit(r, t); } });
-            });
-        });
-        match res {
-            Ok(stats) => {
-                let n = stats.n;
-                let fin = if n >= max_tokens { "length" } else { "stop" };
-                splitter.finish(fin == "length", |r,t| { if !inline { emit(r,t); } });
-                let usage = serde_json::json!({"prompt_tokens":ids.len(), "completion_tokens":n, "total_tokens":ids.len()+n,
-                    "completion_tokens_details":{"reasoning_tokens":splitter.reasoning_tokens}});
-                if stream {
-                    let mut last = chunk(serde_json::json!({}), serde_json::json!(fin));
-                    last["usage"] = usage;
-                    let _ = write!(s, "data: {}\n\ndata: [DONE]\n\n", last);
-                }
-                else {
-                    let mut message = serde_json::json!({"role":"assistant", "content":text});
-                    if !inline && open { message["reasoning_content"] = thought.into(); }
-                    let body = serde_json::json!({"id": id, "object": "chat.completion", "created": created, "model": mname,
-                        "choices": [{"index": 0, "message": message, "finish_reason": fin}],
-                        "usage": usage});
-                    reply(&mut s, "200 OK", "application/json", &body.to_string());
-                }
-                eprintln!("{}", stats.line(ids.len()));
-            }
-            Err(e) => { eprintln!("generation error: {e}"); if !stream { reply(&mut s, "500 Internal Server Error", "application/json", &format!("{{\"error\":{{\"message\":{}}}}}", serde_json::Value::String(e))); } }
-        }
-    }
-    Ok(())
-}
-
 /// Interactive multi-turn chat with the prefix cache: the conversation is re-rendered each turn and only the new suffix is prefilled.
 fn chat(a: &[String]) -> Result<(), String> {
     let model = config::resolve_model(a)?;
@@ -2946,6 +2872,15 @@ fn chat(a: &[String]) -> Result<(), String> {
     let mut engine = engine::load(&model, &dev, ctx)?;
     let mut hist: Vec<(String, String)> = Vec::new();
     if let Some(sys) = arg_val(a, "--system") { hist.push(("system".into(), sys)); }
+    // --image FILE (repeatable): attached to the first user message, before its text (as the chat template orders them)
+    let image_files: Vec<String> = a.windows(2).filter(|w| w[0] == "--image").map(|w| w[1].clone()).collect();
+    let mut images: Vec<vision::VImage> = Vec::new();
+    if !image_files.is_empty() {
+        if engine.image_token().is_none() { return Err(format!("{} does not accept images (no vision tower)", model.display())); }
+        let vcfg = vision::VisionCfg::load(&model);
+        for f in &image_files { images.push(vision::preprocess(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?, &vcfg)?); }
+    }
+    let mut image_text = Some(vision::QWEN_IMAGE_TEXT.repeat(images.len())).filter(|t| !t.is_empty());
     if interactive { eprintln!("[warming up ...]"); }
     engine.warmup(&tk, ctx, thinking, effort, false)?;
     engine.enable_prefix();
@@ -2963,10 +2898,15 @@ fn chat(a: &[String]) -> Result<(), String> {
         if line.is_empty() { continue; }
         if line == "/quit" { break; }
         if line == "/reset" { hist.retain(|(r, _)| r == "system"); eprintln!("[conversation cleared]"); continue; }
+        let line = match image_text.take() { Some(t) => format!("{t}{line}"), None => line };
         hist.push(("user".into(), line));
         let refs: Vec<(&str, &str)> = hist.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect();
         let prompt = engine.render(&refs, thinking, effort);
-        let ids = tk.encode(&prompt);
+        let mut ids = tk.encode(&prompt);
+        if !images.is_empty() {
+            let pad = engine.image_token().unwrap();
+            ids = vision::expand_pads(&ids, pad, &images.iter().map(|i| i.n_tokens).collect::<Vec<_>>())?;
+        }
         if ids.len() + max_tokens + 64 > ctx {
             if !interactive { return Err(format!("prompt of {} tokens + --max-tokens {max_tokens} exceeds --ctx {ctx}", ids.len())); }
             eprintln!("[context full ({} tokens); use /reset]", ids.len()); hist.pop(); continue;
@@ -2983,11 +2923,13 @@ fn chat(a: &[String]) -> Result<(), String> {
                 answer.push_str(piece); print!("{piece}"); std::io::stdout().flush().ok();
             }
         };
-        let stats = engine.generate(engine::GenReq { ids: &ids, max_tokens, ctx, sampling: samp }, &mut |id| {
+        let mut on_tok = |id: u32| {
             let bytes = tk.token_bytes(id);
             splitter.token(bytes.len());
             utf8.push(&bytes, |piece| splitter.push(piece, &mut emit));
-        })?;
+        };
+        let req = engine::GenReq { ids: &ids, max_tokens, ctx, sampling: samp };
+        let stats = if images.is_empty() { engine.generate(req, &mut on_tok)? } else { engine.generate_vision(req, &images, &mut on_tok)? };
         splitter.finish(stats.n >= max_tokens, &mut emit);
         println!();
         if splitter.reasoning_tokens > 0 { eprintln!(); }
@@ -3154,6 +3096,142 @@ fn stats_complete(stats: &Path, dense: &Path) -> bool {
 
 /// One-time activation statistics for the 4-bit sidecars, before the model is opened for chat / serve / benchmark.
 /// Runs as a separate process, so the calibration pass's weights are released before this process loads the model.
+/// Dev: batched-decode throughput without HTTP. `batch-bench --model M [--b 1,2,4,8] [--rounds 40] [--tokens 300] [--temp 1]`
+/// admits B copies of distinct code prompts, then steps until all finish; prints GPU ms/round (BOZEN_TIMING) and aggregate tok/s.
+fn batch_bench(a: &[String]) -> Result<(), String> {
+    let model = config::resolve_model(a)?;
+    let bs: Vec<usize> = arg_val(a, "--b").unwrap_or("1,2,4,8".into()).split(',').filter_map(|x| x.parse().ok()).collect();
+    let max_tokens: usize = arg_val(a, "--tokens").and_then(|x| x.parse().ok()).unwrap_or(300);
+    let temp: f32 = arg_val(a, "--temp").and_then(|x| x.parse().ok()).unwrap_or(1.0);
+    let ctx = 16384;
+    let dev = metal_rt::Device::new()?;
+    let tk = tokenizer::Tokenizer::load(&model)?;
+    let mut engine = engine::load(&model, &dev, ctx)?;
+    let nmax = *bs.iter().max().unwrap_or(&1);
+    engine.enable_concurrency(nmax, ctx)?;
+    let prompts: Vec<Vec<u32>> = (0..nmax).map(|i| tk.encode(&engine.render(&[("user", &format!("{} {}", bench_tag(i as u64), BENCH_CODE[i % BENCH_CODE.len()]))], false, tokenizer::Effort::Xhigh))).collect();
+    for (round, &b) in [1usize].iter().chain(bs.iter()).enumerate() {   // first pass = warm-up
+        let t0 = Instant::now();
+        let mut total = 0usize;
+        let mut live = 0usize;
+        for i in 0..b {
+            let samp = if temp > 0.0 { Some((temp, 0.95, 20, 1234 + i as u32)) } else { None };
+            let (_, first, outs) = engine.batch_admit(&prompts[i], max_tokens, samp)?;
+            total += outs.iter().map(|o| o.toks.len()).sum::<usize>() + first.is_some() as usize;
+            live += first.is_some() as usize;
+            live -= outs.iter().filter(|o| o.done).count();
+        }
+        let t1 = Instant::now();
+        let mut dec = 0usize;
+        while live > 0 {
+            for o in engine.batch_step()? { dec += o.toks.len(); if o.done { live -= 1; } }
+        }
+        total += dec;
+        if round > 0 { println!("B={b}: {} tokens, admit {:.0} ms, decode {:.1} tok/s aggregate ({:.1} incl. admission)", total, (t1 - t0).as_secs_f64() * 1e3, dec as f64 / t1.elapsed().as_secs_f64(), total as f64 / t0.elapsed().as_secs_f64()); }
+    }
+    Ok(())
+}
+
+/// Dev: the batch set's wide multi-row matvec vs single-row qmv (accuracy) and vs 8-row chunks (speed) on real weights.
+fn bench_qmv_wide(a: &[String]) -> Result<(), String> {
+    let model = config::resolve_model(a)?;
+    let dev = metal_rt::Device::new()?;
+    let st = open_model(&model, &dev)?;
+    let mut ks = Kernels::new(dev.clone());
+    let mut kb = Kernels::new_batch(dev.clone());
+    let names = ["language_model.model.layers.0.linear_attn.in_proj_qkv", "language_model.model.layers.0.linear_attn.out_proj", "language_model.model.layers.0.linear_attn.in_proj_z", "language_model.model.layers.0.mlp_hyper_connection.input_mix_weight_down", "language_model.model.layers.3.self_attn.q_proj", "language_model.lm_head"];
+    for name in names {
+        let Ok(w) = st.qweight(name) else { println!("{name}: not found"); continue };
+        let x = dev.alloc(32 * w.k * 2)?;
+        unsafe { let p = metal_rt::contents_ptr(&x) as *mut u16; let mut r = 0x12345u32; for i in 0..32 * w.k { r = r.wrapping_mul(1664525).wrapping_add(1013904223); *p.add(i) = ((((r >> 9) as f32 / 8388608.0 - 0.5) * 2.0).to_bits() >> 16) as u16; } }
+        let y_ref = dev.alloc(32 * w.n * 2)?; let y = dev.alloc(32 * w.n * 2)?;
+        for m in [12usize, 16, 24, 32] {
+            let p = ks.begin()?; for r in 0..m { ks.qmv(&p, &w, 1, View { buf: &x, offset: r * w.k * 2 }, View { buf: &y_ref, offset: r * w.n * 2 })?; } p.finish()?;
+            let p = kb.begin()?; kb.qmv(&p, &w, m, View::new(&x), View::new(&y))?; p.finish()?;
+            let (a1, b1) = (metal_rt::read_bytes(&y_ref, m * w.n * 2), metal_rt::read_bytes(&y, m * w.n * 2));
+            let f = |b: &[u8], i: usize| f32::from_bits((u16::from_le_bytes([b[2 * i], b[2 * i + 1]]) as u32) << 16);
+            let (mut num, mut den) = (0f64, 0f64);
+            for i in 0..m * w.n { let d = (f(&a1, i) - f(&b1, i)) as f64; num += d * d; den += (f(&a1, i) as f64).powi(2); }
+            let time = |k: &mut Kernels, chunks: bool| -> Result<f64, String> {
+                if chunks { unsafe { std::env::set_var("BATCH_QMV_CHUNKS", "1") } } else { unsafe { std::env::remove_var("BATCH_QMV_CHUNKS") } }
+                for _ in 0..3 { let p = k.begin()?; for _ in 0..20 { k.qmv(&p, &w, m, View::new(&x), View::new(&y))?; } p.finish()?; }
+                let p = k.begin()?; for _ in 0..50 { k.qmv(&p, &w, m, View::new(&x), View::new(&y))?; } Ok(p.finish_timed()? / 50.0)
+            };
+            let tw = time(&mut kb, false)?; let tc = time(&mut kb, true)?;
+            unsafe { std::env::remove_var("BATCH_QMV_CHUNKS") }
+            let gb = (w.n * w.k * w.bits as usize / 8) as f64 / 1e9;
+            println!("{name} [{}x{} {}-bit g{} off%16={}] m={m}: rel_rms {:.2e} | wide {:.1} us ({:.0} GB/s) | 8-row chunks {:.1} us", w.n, w.k, w.bits, w.group_size, w.w.offset % 16, (num / den.max(1e-30)).sqrt(), tw * 1e6, gb / tw, tc * 1e6);
+        }
+    }
+    Ok(())
+}
+
+/// Dev: image preprocessing vs the reference processor. `vision-pre-test <golden_dir> [model_dir]` (oracle/vision_ref.py output).
+fn vision_pre_test(a: &[String]) -> Result<(), String> {
+    let g = PathBuf::from(a.get(2).ok_or("usage: vision-pre-test <golden_dir> [model_dir]")?);
+    let cfg = match a.get(3) { Some(m) => vision::VisionCfg::load(Path::new(m)), None => vision::VisionCfg::default() };
+    let bytes = std::fs::read(g.join("image.png")).map_err(|e| e.to_string())?;
+    let t0 = Instant::now();
+    let im = vision::preprocess(&bytes, &cfg)?;
+    let dt = t0.elapsed();
+    let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(g.join("grid.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let gold: Vec<f32> = std::fs::read(g.join("pixel_values.f32")).map_err(|e| e.to_string())?.chunks(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    // reference rows hold both temporal frames (C, T, P, P): compare frame 0
+    let (ps, n) = (cfg.patch, gold.len() / (3 * cfg.temporal * cfg.patch * cfg.patch));
+    let (mut maxd, mut bad) = (0f32, 0usize);
+    for r in 0..n.min(im.patches.len() / (3 * ps * ps)) { for c in 0..3 { for i in 0..ps * ps {
+        let gv = gold[((r * 3 + c) * cfg.temporal) * ps * ps + i];
+        let mv = im.patches[(r * 3 + c) * ps * ps + i];
+        let d = (gv - mv).abs(); if d > 1e-6 { bad += 1; } maxd = maxd.max(d);
+    } } }
+    println!("grid ours {:?} ref {} | tokens {} | patches {} vs {} | max |diff| {:.2e}, {} values differ | {:.1} ms",
+             im.grid, meta["grid_thw"], im.n_tokens, im.patches.len() / (3 * ps * ps), n, maxd, bad, dt.as_secs_f64() * 1e3);
+    Ok(())
+}
+
+/// Dev: the vision tower vs the MLX reference. `vit-test <model_dir> <golden_dir>` (oracle/vision_ref.py output).
+fn vit_test(a: &[String]) -> Result<(), String> {
+    let model = PathBuf::from(a.get(2).ok_or("usage: vit-test <model_dir> <golden_dir>")?);
+    let g = PathBuf::from(a.get(3).ok_or("usage: vit-test <model_dir> <golden_dir>")?);
+    let dev = metal_rt::Device::new()?;
+    let ck = Checkpoint::open(&model)?;
+    let t0 = Instant::now();
+    // each architecture runs its own tower (own kernel set)
+    enum AnyVit { Flash(arch::qwen4_exp::vit::Vit), Q35(arch::qwen35::vit::Vit) }
+    let mut vit = match config::arch(&model) { Some((config::Arch::Qwen35, _)) => AnyVit::Q35(arch::qwen35::vit::Vit::load(&ck, &dev)?), _ => AnyVit::Flash(arch::qwen4_exp::vit::Vit::load(&ck, &dev)?) };
+    eprintln!("vision tower loaded in {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+    let out_hidden = match &vit { AnyVit::Flash(v) => v.out_hidden, AnyVit::Q35(v) => v.out_hidden };
+    let mut fwd = |vit: &mut AnyVit, im: &vision::VImage, merge: usize, out: &metal_rt::Buffer, dbg: Option<&mut dyn FnMut(&str, &metal_rt::Buffer, usize, usize)>| -> Result<(), String> {
+        match vit { AnyVit::Flash(v) => v.forward(&dev, im, merge, out, dbg), AnyVit::Q35(v) => v.forward(&dev, im, merge, out, dbg) } };
+    let cfg = vision::VisionCfg::load(&model);
+    let im = vision::preprocess(&std::fs::read(g.join("image.png")).map_err(|e| e.to_string())?, &cfg)?;
+    let rd = |name: &str| -> Result<Vec<f32>, String> { Ok(std::fs::read(g.join(name)).map_err(|e| format!("{name}: {e}"))?.chunks(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()) };
+    let cmp = |label: &str, got: &[f32], want: &[f32]| {
+        let n = got.len().min(want.len());
+        let (mut num, mut den, mut mx) = (0f64, 0f64, 0f32);
+        for i in 0..n { let d = (got[i] - want[i]) as f64; num += d * d; den += (want[i] as f64).powi(2); mx = mx.max((got[i] - want[i]).abs()); }
+        println!("{label:12} rel_rms {:.2e}  max|diff| {:.3e}  ({} values)", (num / den.max(1e-30)).sqrt(), mx, n);
+    };
+    let bf = |b: &metal_rt::Buffer, n: usize| -> Vec<f32> { metal_rt::read_bytes(b, n * 2).chunks(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect() };
+    let (pe, b0) = (rd("patch_embed.f32")?, rd("block0.f32")?);
+    let out = dev.alloc(im.n_tokens * out_hidden * 2)?;
+    let mut dbg = |stage: &str, b: &metal_rt::Buffer, r: usize, c: usize| {
+        let got = bf(b, r * c);
+        if std::env::var("VIT_DUMP").is_ok() { let _ = std::fs::write(g.join(format!("ours_{stage}.f32")), got.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()); }
+        if stage == "patch_embed" { cmp("patch_embed", &got, &pe); } else if stage == "block0" { cmp("block0", &got, &b0); }
+        else if stage == "pre_merger" { if let Ok(w) = rd("pre_merger.f32") { cmp("pre_merger", &got, &w); } }
+    };
+    fwd(&mut vit, &im, cfg.merge, &out, Some(&mut dbg))?;
+    let got = bf(&out, im.n_tokens * out_hidden);
+    cmp("merger", &got, &rd("merger.f32")?);
+    // timing (warm)
+    for _ in 0..2 { fwd(&mut vit, &im, cfg.merge, &out, None)?; }
+    let t1 = Instant::now();
+    for _ in 0..3 { fwd(&mut vit, &im, cfg.merge, &out, None)?; }
+    println!("vision tower: {} patches -> {} tokens in {:.1} ms", im.patches.len() / 768, im.n_tokens, t1.elapsed().as_secs_f64() * 1e3 / 3.0);
+    Ok(())
+}
+
 fn ensure_calibration(model: &Path) -> Result<(), String> {
     if std::env::var("BOZEN_NO_CALIB").is_ok() || !matches!(config::arch(model), Some((config::Arch::Qwen, _))) { return Ok(()); }
     let stats = std::env::var("BOZEN_CALIB").map(PathBuf::from).unwrap_or_else(|_| cache_dir(model).join("calib_diag.bin"));
@@ -3335,7 +3413,15 @@ fn bench(a: &[String]) -> Result<(), String> {
     let gen_max: usize = config::opt_parse(a, "--max-tokens", "benchmark", "max_tokens", 400)?;
     let ctxs = bench_contexts(a)?;
     let n_gen: usize = config::opt_parse(a, "--gen", "benchmark", "context_gen", 300)?;
-    if let Some(url) = arg_val(a, "--url") { return bench_remote(a, &url, so, reps, gen_max, &ctxs, n_gen); }
+    if let Some(url) = arg_val(a, "--url") {
+        if let Some(imgs) = arg_val(a, "--image") { return bench_image(a, &url, so, gen_max, &imgs); }
+        if let Some(cl) = arg_val(a, "--clients") {
+            let clients: Vec<usize> = cl.split(',').filter(|x| !x.is_empty()).map(|x| x.trim().parse::<usize>().map_err(|_| format!("bad --clients entry {x}"))).collect::<Result<_, _>>()?;
+            return bench_clients(a, &url, so, gen_max, &clients);
+        }
+        return bench_remote(a, &url, so, reps, gen_max, &ctxs, n_gen);
+    }
+    if arg_val(a, "--clients").is_some() { return Err("--clients needs a server: start `bozenai serve --concurrency N` and pass --url http://127.0.0.1:PORT".into()); }
     let model = config::resolve_model(a)?;
     // optional: build contexts from real source files ("Code (Mixed)" workload) instead of random words
     let code_files: Vec<String> = match arg_val(a, "--code-dir") {
@@ -3960,6 +4046,138 @@ fn http_lines(host: &str, port: u16, method: &str, path: &str, key: Option<&str>
 
 /// The benchmark workload against another OpenAI-compatible server (e.g. oMLX), for a like-for-like comparison.
 #[allow(clippy::too_many_arguments)]
+struct Remote { host: String, port: u16, key: Option<String>, model: String }
+
+fn remote_open(a: &[String], url: &str) -> Result<Remote, String> {
+    let rest = url.strip_prefix("http://").ok_or("--url must start with http:// (https is not supported)")?;
+    let hostport = rest.split('/').next().unwrap_or("");
+    let (host, port) = match hostport.rsplit_once(':') { Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| format!("bad port in {url}"))?), None => (hostport.to_string(), 80) };
+    let key = arg_val(a, "--api-key").or_else(|| std::env::var("OPENAI_API_KEY").ok());
+    let model = match arg_val(a, "--model") { Some(m) => m, None => {
+        let mut body = String::new();
+        let code = http_lines(&host, port, "GET", "/v1/models", key.as_deref(), "", &mut |l| { body.push_str(l); body.push('\n'); })?;
+        if code != 200 { return Err(format!("GET /v1/models: HTTP {code} {}", body.trim())); }
+        let j: serde_json::Value = serde_json::from_str(&body).map_err(|e| format!("/v1/models: {e}"))?;
+        j["data"][0]["id"].as_str().ok_or("the server lists no models; pass --model <name>")?.to_string()
+    } };
+    Ok(Remote { host, port, key, model })
+}
+
+/// One streamed chat request: (completion tokens, prompt tokens, time to first token s, decode tok/s, total s).
+fn remote_req(r: &Remote, so: (f32, f32, usize, u64), seed: u64, prompt: &str, max: usize) -> Result<(usize, usize, f64, f64, f64), String> {
+    let mut body = serde_json::json!({"model": r.model, "messages": [{"role": "user", "content": prompt}], "max_tokens": max, "stream": true,
+        "stream_options": {"include_usage": true}, "chat_template_kwargs": {"enable_thinking": false}, "temperature": so.0, "top_p": so.1, "seed": seed as u32});
+    if so.2 > 0 { body["top_k"] = serde_json::json!(so.2); }
+    let t0 = Instant::now();
+    let (mut first, mut last, mut chunks, mut usage, mut err) = (None::<f64>, 0f64, 0usize, None::<(usize, usize)>, String::new());
+    let code = http_lines(&r.host, r.port, "POST", "/v1/chat/completions", r.key.as_deref(), &body.to_string(), &mut |l| {
+        let Some(d) = l.strip_prefix("data:") else { if !l.is_empty() { err.push_str(l); } return };
+        let d = d.trim(); if d == "[DONE]" { return; }
+        let Ok(j) = serde_json::from_str::<serde_json::Value>(d) else { return };
+        if let Some(u) = j.get("usage").filter(|u| !u.is_null()) { usage = Some((u["completion_tokens"].as_u64().unwrap_or(0) as usize, u["prompt_tokens"].as_u64().unwrap_or(0) as usize)); }
+        let c = &j["choices"][0]["delta"];
+        if c["content"].as_str().is_some_and(|x| !x.is_empty()) || c["reasoning_content"].as_str().is_some_and(|x| !x.is_empty()) {
+            let now = t0.elapsed().as_secs_f64(); first.get_or_insert(now); last = now; chunks += 1;
+        }
+    })?;
+    if code != 200 { return Err(format!("HTTP {code}: {}", err.chars().take(300).collect::<String>())); }
+    let f = first.ok_or("no tokens streamed")?;
+    let (n, pt) = usage.unwrap_or((chunks, 0));
+    Ok((n, pt, f, (n.max(2) - 1) as f64 / (last - f).max(1e-9), t0.elapsed().as_secs_f64()))
+}
+
+/// Image requests against a server: each file (comma-separated) is sent as a base64 data URI with a fixed instruction,
+/// `--reps` times after one warm-up; reports time to first token (includes image encoding + prefill) and decode tok/s.
+fn bench_image(a: &[String], url: &str, so: (f32, f32, usize, u64), gen_max: usize, files: &str) -> Result<(), String> {
+    let r = remote_open(a, url)?;
+    let reps: usize = arg_val(a, "--reps").and_then(|x| x.parse().ok()).unwrap_or(3);
+    // --image-tag-first: a unique tag BEFORE the image, so no server can reuse the image's KV from a prefix cache
+    // (measures image encoding + prefill; image-feature caches still apply)
+    let tag_first = a.iter().any(|x| x == "--image-tag-first");
+    let enc = |b: &[u8]| -> String { const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut o = String::with_capacity(b.len() * 4 / 3 + 4);
+        for c in b.chunks(3) { let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+            o.push(T[(n >> 18) as usize & 63] as char); o.push(T[(n >> 12) as usize & 63] as char);
+            o.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' }); o.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' }); }
+        o };
+    println!("image benchmark of {url} (model {}) | {} | thinking off | up to {gen_max} tokens, {reps} reps", r.model, sampling_desc(so));
+    println!("{:>28} | {:>10} {:>10} | {:>12}", "image", "TTFT p50", "TTFT min", "decode p50");
+    for (fi, f) in files.split(',').enumerate() {
+        let bytes = std::fs::read(f).map_err(|e| format!("{f}: {e}"))?;
+        let mime = if f.ends_with(".png") { "image/png" } else if f.ends_with(".webp") { "image/webp" } else { "image/jpeg" };
+        let uri = format!("data:{mime};base64,{}", enc(&bytes));
+        let send = |seed: u64| -> Result<(usize, f64, f64), String> {
+            let mut body = serde_json::json!({"model": r.model, "max_tokens": gen_max, "stream": true, "stream_options": {"include_usage": true},
+                "chat_template_kwargs": {"enable_thinking": false}, "temperature": so.0, "top_p": so.1, "seed": seed as u32,
+                "messages": [{"role": "user", "content": if tag_first {
+                    serde_json::json!([{"type": "text", "text": format!("{} ", bench_tag(seed))}, {"type": "image_url", "image_url": {"url": uri}}, {"type": "text", "text": "Describe this image in detail."}])
+                } else {
+                    serde_json::json!([{"type": "image_url", "image_url": {"url": uri}}, {"type": "text", "text": format!("{} Describe this image in detail.", bench_tag(seed))}])
+                }}]});
+            if so.2 > 0 { body["top_k"] = serde_json::json!(so.2); }
+            let t0 = Instant::now();
+            let (mut first, mut last, mut n, mut err) = (None::<f64>, 0f64, 0usize, String::new());
+            let code = http_lines(&r.host, r.port, "POST", "/v1/chat/completions", r.key.as_deref(), &body.to_string(), &mut |l| {
+                let Some(d) = l.strip_prefix("data:") else { if !l.is_empty() { err.push_str(l); } return };
+                let Ok(j) = serde_json::from_str::<serde_json::Value>(d.trim()) else { return };
+                if let Some(u) = j.get("usage").filter(|u| !u.is_null()) { n = u["completion_tokens"].as_u64().unwrap_or(0) as usize; }
+                let c = &j["choices"][0]["delta"];
+                if c["content"].as_str().is_some_and(|x| !x.is_empty()) || c["reasoning_content"].as_str().is_some_and(|x| !x.is_empty()) {
+                    let now = t0.elapsed().as_secs_f64(); first.get_or_insert(now); last = now; }
+            })?;
+            if code != 200 { return Err(format!("HTTP {code}: {}", err.chars().take(300).collect::<String>())); }
+            let f = first.ok_or("no tokens")?;
+            Ok((n, f, (n.max(2) - 1) as f64 / (last - f).max(1e-9)))
+        };
+        send(1)?;   // warm-up (vision tower load, pipelines)
+        let (mut tt, mut dd) = (vec![], vec![]);
+        for i in 0..reps { let (_, f, d) = send(1000 + (fi * 100 + i) as u64)?; tt.push(f * 1e3); dd.push(d); }
+        let med = |v: &mut Vec<f64>| { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v[v.len() / 2] };
+        let tmin = tt.iter().cloned().fold(f64::INFINITY, f64::min);
+        let name = std::path::Path::new(f).file_name().and_then(|x| x.to_str()).unwrap_or(f).to_string();
+        println!("{:>28} | {:>7.0} ms {:>7.0} ms | {:>8.1} t/s", name, med(&mut tt), tmin, med(&mut dd));
+    }
+    Ok(())
+}
+
+/// Concurrent clients against a server: for each N, N threads each send `--per-client` requests (code and prose
+/// alternating, distinct prompts) back to back. Reports aggregate throughput (all completion tokens / wall time),
+/// per-request decode tok/s and time to first token (from send, includes queueing).
+fn bench_clients(a: &[String], url: &str, so: (f32, f32, usize, u64), gen_max: usize, clients: &[usize]) -> Result<(), String> {
+    let r = remote_open(a, url)?;
+    let per: usize = arg_val(a, "--per-client").and_then(|x| x.parse().ok()).unwrap_or(4);
+    let ctx_tokens: usize = arg_val(a, "--client-ctx").and_then(|x| x.parse().ok()).unwrap_or(0);
+    let long: Option<(tokenizer::Tokenizer, LongCorpus)> = if ctx_tokens > 0 {
+        let tk = tokenizer::Tokenizer::load(&config::resolve_model(a)?)?; let c = long_corpus(&tk, a)?; Some((tk, c)) } else { None };
+    println!("concurrent benchmark of {url} (model {}) | {} | thinking off | {per} requests per client, up to {gen_max} tokens each{}",
+             r.model, sampling_desc(so), if ctx_tokens > 0 { format!(", {ctx_tokens}-token prompts") } else { String::new() });
+    eprintln!("[warm-up ...]");
+    remote_req(&r, so, 1, &format!("{} {}", bench_tag(1), BENCH_CODE[0]), 64)?;
+    println!("{:>7} | {:>10} {:>9} | {:>14} {:>14} | {:>10} {:>10} | {:>6}", "clients", "aggregate", "wall s", "decode/req p50", "decode/req min", "TTFT p50", "TTFT p95", "errors");
+    for &n in clients {
+        let prompts: Vec<Vec<String>> = (0..n).map(|c| (0..per).map(|i| {
+            let k = c * per + i;
+            if let Some((tk, corpus)) = &long { corpus.message(tk, if k % 2 == 0 { "code" } else { "prose" }, ctx_tokens, (n * 1000 + k) as u64) }
+            else if k % 2 == 0 { format!("{} {}", bench_tag(k as u64), BENCH_CODE[k / 2 % BENCH_CODE.len()]) }
+            else { format!("{} {}", bench_tag(k as u64), BENCH_PROSE[k / 2 % BENCH_PROSE.len()]) }
+        }).collect()).collect();
+        let t0 = Instant::now();
+        let results: Vec<Vec<Result<(usize, usize, f64, f64, f64), String>>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = prompts.iter().enumerate().map(|(c, ps)| { let r = &r; sc.spawn(move || {
+                ps.iter().enumerate().map(|(i, p)| remote_req(r, so, so.3.wrapping_add((c * 131 + i) as u64 * 7919), p, gen_max)).collect::<Vec<_>>()
+            }) }).collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        });
+        let wall = t0.elapsed().as_secs_f64();
+        let (mut toks, mut errs, mut dec, mut ttft) = (0usize, 0usize, vec![], vec![]);
+        for x in results.iter().flatten() { match x { Ok((c, _, f, d, _)) => { toks += c; dec.push(*d); ttft.push(*f * 1e3); } Err(e) => { errs += 1; eprintln!("  error: {e}"); } } }
+        let q = |v: &mut Vec<f64>, p: f64| { if v.is_empty() { return 0.0 } v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v[((v.len() - 1) as f64 * p).round() as usize] };
+        let dmin = dec.iter().cloned().fold(f64::INFINITY, f64::min);
+        println!("{:>7} | {:>6.1} t/s {:>9.1} | {:>10.1} t/s {:>10.1} t/s | {:>7.0} ms {:>7.0} ms | {:>6}", n, toks as f64 / wall, wall, q(&mut dec.clone(), 0.5), if dmin.is_finite() { dmin } else { 0.0 }, q(&mut ttft.clone(), 0.5), q(&mut ttft, 0.95), errs);
+    }
+    Ok(())
+}
+
 fn bench_remote(a: &[String], url: &str, so: (f32, f32, usize, u64), reps: usize, gen_max: usize, ctxs: &[usize], n_gen: usize) -> Result<(), String> {
     let rest = url.strip_prefix("http://").ok_or("--url must start with http:// (https is not supported)")?;
     let hostport = rest.split('/').next().unwrap_or("");
@@ -4026,7 +4244,7 @@ fn bench_remote(a: &[String], url: &str, so: (f32, f32, usize, u64), reps: usize
     Ok(())
 }
 
-const DEV_COMMANDS: &[&str] = &["dev", "inspect", "qmv-test", "hc-test", "moe-test", "bench-gemm", "bench-qgemm", "bench-moe", "gdn-test", "bench-gdn", "profile-gdn", "attn-test", "bench-attn", "bench-dispatch", "model-test", "layer-test", "tok-test", "tok-dump", "generate-dev", "profile-model", "moe-prefill-test", "hc-fused-test", "bench-moe-t", "bench-moe-prefill", "bench-moe-stages", "bench-hc-stages", "idx-test", "decode-bench", "mtp-accept", "spec-test", "verify-test", "row-diag", "prefill-test", "det-test", "pf-det", "chat-test", "bench-overlap", "bench-i8", "bench-dense-a8", "chunk-test", "bench-layout-i8", "bench-layout-in", "bench-qmv-mt", "bench-hc-prefill", "ppl", "bench-layout", "bench-moe-a8", "bench-bw", "bench-qmv", "q35-test", "q35-probe", "q35-recur", "q35-bench-qmv", "q35-bench-qverify", "qverify-unit", "qverify-probe", "attn-row-test", "verify-diff", "q35-profile", "q35-bench-attn", "q35-gqa-test", "q35-bench-a8", "q35-mtp-tf", "gguf-diff"];
+const DEV_COMMANDS: &[&str] = &["dev", "batch-bench", "vision-pre-test", "vit-test", "bench-qmv-wide", "inspect", "qmv-test", "hc-test", "moe-test", "bench-gemm", "bench-qgemm", "bench-moe", "gdn-test", "bench-gdn", "profile-gdn", "attn-test", "bench-attn", "bench-dispatch", "inkling-test", "inkling-load", "model-test", "layer-test", "tok-test", "tok-dump", "generate-dev", "profile-model", "moe-prefill-test", "hc-fused-test", "bench-moe-t", "bench-moe-prefill", "bench-moe-stages", "bench-hc-stages", "idx-test", "decode-bench", "mtp-accept", "spec-test", "verify-test", "row-diag", "prefill-test", "det-test", "pf-det", "chat-test", "bench-overlap", "bench-i8", "bench-dense-a8", "chunk-test", "bench-layout-i8", "bench-layout-in", "bench-qmv-mt", "bench-hc-prefill", "ppl", "bench-layout", "bench-moe-a8", "bench-bw", "bench-qmv", "q35-test", "q35-probe", "q35-recur", "q35-bench-qmv", "q35-bench-qverify", "qverify-unit", "qverify-probe", "attn-row-test", "verify-diff", "q35-profile", "q35-bench-attn", "q35-gqa-test", "q35-bench-a8", "q35-mtp-tf", "gguf-diff"];
 
 const HELP: &str = "bozenai - fast local LLM inference on Apple Silicon (Metal)
 
@@ -4053,17 +4271,21 @@ housekeeping:
 
 fn help_for(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
-        "chat" | "generate" => "bozenai chat [\"PROMPT\" | --prompt TEXT | --prompt-file F | < stdin] [--model M] [--system TEXT] [--ctx 32768]
+        "chat" | "generate" => "bozenai chat [\"PROMPT\" | --prompt TEXT | --prompt-file F | < stdin] [--model M] [--system TEXT] [--image FILE ...] [--ctx 32768]
              [--max-tokens 1024] [--think|--no-think] [--effort low|medium|xhigh] [--temp T] [--top-p P] [--top-k K] [--seed S] [--no-calib]
   Without a prompt: interactive chat (/reset clears the conversation, /quit exits).
   With a prompt: prints the answer to stdout (timing to stderr) and exits. Config section: [chat].
   The first start calibrates the model once (a few minutes); --no-calib skips that and the 4-bit sidecars.",
         "serve" => "bozenai serve [--model M] [--host 127.0.0.1] [--port 8080] [--ctx 524288] [--max-tokens 1024] [--think|--no-think]
-              [--temp T] [--top-p P] [--top-k K] [--no-calib]
+              [--temp T] [--top-p P] [--top-k K] [--concurrency N] [--no-calib]
+  --concurrency N (2..8, Qwen3.8-Flash-Next and Qwen3.8-27B): decode up to N requests together on the batched kernel set; --ctx is then
+  the context of each slot (default 65536; memory grows with N x ctx).
   OpenAI-compatible server. Per-request fields override the defaults: temperature, top_p, top_k, seed, max_tokens,
-  stream, chat_template_kwargs.enable_thinking. Config section: [serve].",
+  stream, chat_template_kwargs.enable_thinking. Config section: [serve].
+  Live dashboard at http://HOST:PORT/ (JSON at /metrics, SSE at /metrics/stream). Requests queue while one runs.",
         "benchmark" | "bench" => "bozenai benchmark [--model M] [--reps 2] [--max-tokens 400] [--ctx 1024,16384,65536] [--gen 300] [--temp T] [--top-p P] [--top-k K] [--no-calib]
 bozenai benchmark --url http://HOST:PORT [--model NAME] [--api-key KEY]   (same workload against another server)
+bozenai benchmark --url http://HOST:PORT --clients 1,2,4,8 [--per-client 4] [--client-ctx N]   (concurrent clients)
   1. generation: 6 code + 4 prose prompts x reps (after a warm-up), thinking off, configured sampling;
      reports mean/median decode tok/s and time to first token for code and prose separately.
   2. long context: prefill tok/s and decode tok/s at each context length (--ctx \"\" skips it).
@@ -4079,6 +4301,569 @@ bozenai benchmark --url http://HOST:PORT [--model NAME] [--api-key KEY]   (same 
   show: effective settings (and which differ from the defaults); init: write the documented default config file.",
         _ => return None,
     })
+}
+
+// ---- Inkling 2 kernel self-test: every kernel against a CPU reference on random data ----
+fn it_bf(x: f32) -> u16 { weights::mlx_quant::bf16(x) }
+fn it_rng(s: &mut u64) -> f32 { *s ^= *s << 13; *s ^= *s >> 7; *s ^= *s << 17; ((*s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0 }
+fn it_put_bf(b: &metal_rt::Buffer, v: &[f32]) { let p = metal_rt::contents_ptr(b) as *mut u16; for (i, x) in v.iter().enumerate() { unsafe { *p.add(i) = it_bf(*x); } } }
+fn it_put_f32(b: &metal_rt::Buffer, v: &[f32]) { let p = metal_rt::contents_ptr(b) as *mut f32; for (i, x) in v.iter().enumerate() { unsafe { *p.add(i) = *x; } } }
+fn it_put_u8(b: &metal_rt::Buffer, v: &[u8]) { unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), metal_rt::contents_ptr(b), v.len()); } }
+fn it_put_u32(b: &metal_rt::Buffer, v: &[u32]) { let p = metal_rt::contents_ptr(b) as *mut u32; for (i, x) in v.iter().enumerate() { unsafe { *p.add(i) = *x; } } }
+fn it_put_i32(b: &metal_rt::Buffer, v: &[i32]) { let p = metal_rt::contents_ptr(b) as *mut i32; for (i, x) in v.iter().enumerate() { unsafe { *p.add(i) = *x; } } }
+fn want_conv(w: &[f32], x: &[f32], c: usize) -> f32 {
+    let a = f32::from_bits((weights::mlx_quant::bf16(w[c * 4 + 3] * x[c]) as u32) << 16);
+    (a + x[c]) / 5f32.sqrt()
+}
+fn it_round(v: &[f32]) -> Vec<f32> { v.iter().map(|x| f32::from_bits((it_bf(*x) as u32) << 16)).collect() }
+fn it_get_bf(b: &metal_rt::Buffer, n: usize) -> Vec<f32> { bf16_bytes(metal_rt::read_bytes(b, n * 2)) }
+fn it_get_f32(b: &metal_rt::Buffer, n: usize) -> Vec<f32> { metal_rt::read_bytes(b, n * 4).chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() }
+fn it_get_i32(b: &metal_rt::Buffer, n: usize) -> Vec<i32> { metal_rt::read_bytes(b, n * 4).chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect() }
+
+/// `bozenai inkling-test`: each Inkling 2 kernel against its CPU reference (random inputs).
+fn inkling_test() -> Result<(), String> {
+    use kernels::inkling2 as ik;
+    let dev = metal_rt::Device::new()?;
+    let mut k = ik::Kernels::new(dev.clone());
+    let mut ok = true;
+    let mut s = 0x9E3779B97F4A7C15u64;
+
+    // ---- qmv: 8-bit affine g64 with bias (the trunk) ----
+    {
+        let (m, n, kk, gs) = (2usize, 64usize, 256usize, 64usize);
+        let codes: Vec<u32> = (0..n * kk).map(|_| (it_rng(&mut s) * 0.5 + 0.5).mul_add(255.9, 0.0) as u32).collect();
+        let mut packed = vec![0u8; n * kk];
+        for (i, c) in codes.iter().enumerate() { packed[i] = *c as u8; }
+        let scales: Vec<f32> = (0..n * kk / gs).map(|_| 0.002 + it_rng(&mut s).abs() * 0.01).collect();
+        let biases: Vec<f32> = (0..n * kk / gs).map(|_| it_rng(&mut s) * 0.01).collect();
+        let x: Vec<f32> = (0..m * kk).map(|_| it_rng(&mut s) * 2.0).collect();
+        let (wb, sb, bb, xb, yb) = (dev.alloc(n * kk)?, dev.alloc(scales.len() * 2)?, dev.alloc(biases.len() * 2)?, dev.alloc(m * kk * 2)?, dev.alloc(m * n * 2)?);
+        it_put_u8(&wb, &packed); it_put_bf(&sb, &scales); it_put_bf(&bb, &biases); it_put_bf(&xb, &x);
+        let (scales, biases, x) = (it_get_bf(&sb, scales.len()), it_get_bf(&bb, biases.len()), it_get_bf(&xb, x.len()));
+        let wt = kernels::QWeight { w: kernels::View::new(&wb), scales: kernels::View::new(&sb), biases: kernels::View::new(&bb), bits: 8, group_size: gs as u32, n, k: kk };
+        let p = k.begin()?; k.qmv(&p, ik::default_qmv_cfg(n, kk), &wt, m, kernels::View::new(&xb), kernels::View::new(&yb))?; p.finish()?;
+        let mut want = vec![0f32; m * n];
+        for r in 0..m { for j in 0..n { let mut acc = 0f32;
+            for i in 0..kk { let g = i / gs; let q = codes[j * kk + i] as f32; let wv = f32::from_bits((it_bf(scales[j * kk / gs + g] * q + biases[j * kk / gs + g]) as u32) << 16); acc += x[r * kk + i] * wv; }
+            want[r * n + j] = acc; } }
+        // bf16 output: a flipped rounding boundary (different fp32 accumulation order) is one 2^-9 ulp
+        ok &= compare("qmv8", &it_get_bf(&yb, m * n), &it_round(&want), 6e-3);
+    }
+
+    // ---- attention head preparation: l2_clip (with scale / without) and the value norm ----
+    {
+        let (rows, d) = (4usize, 128usize);
+        let x: Vec<f32> = (0..rows * d).map(|_| it_rng(&mut s) * 30.0).collect();
+        // per-head scales [24][d]: row group g uses scale row g % 24 (q_scale / rel_scale are per head)
+        let sc: Vec<f32> = (0..24 * d).map(|_| 0.5 + it_rng(&mut s).abs()).collect();
+        let (xb, sb, yb, vb) = (dev.alloc(rows * d * 2)?, dev.alloc(24 * d * 2)?, dev.alloc(rows * d * 2)?, dev.alloc(rows * d * 2)?);
+        it_put_bf(&xb, &x); it_put_bf(&sb, &sc);
+        let (x, sc) = (it_get_bf(&xb, x.len()), it_get_bf(&sb, sc.len()));
+        let p = k.begin()?;
+        k.l2_clip(&p, kernels::View::new(&xb), Some(kernels::View::new(&sb)), kernels::View::new(&yb), d, rows, 22.627417)?;
+        k.l2_clip(&p, kernels::View::new(&xb), None, kernels::View::new(&vb), d, rows, 22.627417)?;
+        k.rms_ng(&p, kernels::View::new(&xb), kernels::View::new(&xb), d, rows, 1e-6)?;
+        p.finish()?;
+        let clip = |scale: Option<&Vec<f32>>, thr: f32| -> Vec<f32> {
+            (0..rows * d).map(|i| { let v = x[i] * scale.map_or(1.0, |s| s[((i / d) % 24) * d + i % d]); v }).collect::<Vec<f32>>()
+                .chunks(d).enumerate().flat_map(|(_, row)| { let n = row.iter().map(|v| v * v).sum::<f32>().sqrt();
+                    row.iter().map(|v| f32::from_bits((it_bf(v * (thr / (n + 1e-6)).min(1.0)) as u32) << 16)).collect::<Vec<f32>>() }).collect() };
+        ok &= compare("l2_clip_q", &it_get_bf(&yb, rows * d), &it_round(&clip(Some(&sc), 22.627417)), 1e-3);
+        ok &= compare("l2_clip_k", &it_get_bf(&vb, rows * d), &it_round(&clip(None, 22.627417)), 1e-3);
+        let mut want = vec![0f32; rows * d];
+        for r in 0..rows { let ss: f32 = (0..d).map(|i| x[r * d + i] * x[r * d + i]).sum(); let inv = (ss / d as f32 + 1e-6).sqrt().recip();
+            for i in 0..d { want[r * d + i] = f32::from_bits((it_bf(x[r * d + i] * inv) as u32) << 16); } }
+        ok &= compare("rms_ng", &it_get_bf(&xb, rows * d), &it_round(&want), 1e-3);
+    }
+
+    // ---- short convolutions: static (sliding layers) and dynamic (global layers) ----
+    {
+        let (c, rows, kk) = (64usize, 5usize, 4usize);
+        let x: Vec<f32> = (0..c * rows).map(|_| it_rng(&mut s)).collect();
+        let st: Vec<f32> = (0..(kk - 1) * c).map(|_| it_rng(&mut s)).collect();
+        let w: Vec<f32> = (0..c * kk).map(|_| it_rng(&mut s) * 0.5).collect();
+        let res: Vec<f32> = (0..c * rows).map(|_| it_rng(&mut s)).collect();
+        let (xb, stb, wb, rb, yb, nb) = (dev.alloc(c * rows * 2)?, dev.alloc((kk - 1) * c * 4)?, dev.alloc(c * kk * 2)?, dev.alloc(c * rows * 2)?, dev.alloc(c * rows * 2)?, dev.alloc((kk - 1) * c * 4)?);
+        it_put_bf(&xb, &x); it_put_f32(&stb, &st); it_put_bf(&wb, &w); it_put_bf(&rb, &res);
+        let (x, w, res) = (it_get_bf(&xb, x.len()), it_get_bf(&wb, w.len()), it_get_bf(&rb, res.len()));
+        let p = k.begin()?;
+        k.sconv(&p, kernels::View::new(&xb), kernels::View::new(&stb), kernels::View::new(&wb), Some(kernels::View::new(&rb)), kernels::View::new(&yb), kernels::View::new(&nb), c, rows, (kk as f32 + 1.0).sqrt())?;
+        p.finish()?;
+        let mut want = vec![0f32; c * rows];
+        for cc in 0..c { for t in 0..rows { let mut acc = 0f32;
+            for lag in 0..kk { let idx = t as i64 + lag as i64 - kk as i64 + 1;
+                acc += w[cc * kk + lag] * if idx < 0 { st[(idx + kk as i64 - 1) as usize * c + cc] } else { x[idx as usize * c + cc] }; }
+            want[t * c + cc] = f32::from_bits((it_bf((acc + x[t * c + cc]) / (kk as f32 + 1.0).sqrt() + res[t * c + cc]) as u32) << 16); } }
+        ok &= compare("sconv", &it_get_bf(&yb, c * rows), &it_round(&want), 2e-3);   // one bf16 ulp on some rows
+        let mut nwant = vec![0f32; (kk - 1) * c];
+        for cc in 0..c { for si in 0..kk - 1 { let idx = rows as i64 + si as i64 - kk as i64 + 1;
+            nwant[si * c + cc] = if idx < 0 { st[(idx + kk as i64 - 1) as usize * c + cc] } else { x[idx as usize * c + cc] }; } }
+        ok &= compare("sconv_state", &it_get_f32(&nb, (kk - 1) * c), &nwant, 1e-6);
+
+        // dynamic variant
+        let heads = 8usize;
+        let (rows2, ch) = (4usize, c);
+        let x2: Vec<f32> = (0..ch * rows2).map(|_| it_rng(&mut s)).collect();
+        let st2: Vec<f32> = (0..(kk - 1) * ch).map(|_| it_rng(&mut s)).collect();
+        let stat: Vec<f32> = (0..kk * ch).map(|_| it_rng(&mut s) * 0.5).collect();
+        let dynw: Vec<f32> = (0..rows2 * heads * kk).map(|_| it_rng(&mut s)).collect();
+        let (x2b, st2b, statb, dynb, y2b, n2b) = (dev.alloc(ch * rows2 * 2)?, dev.alloc((kk - 1) * ch * 4)?, dev.alloc(kk * ch * 2)?, dev.alloc(rows2 * heads * kk * 4)?, dev.alloc(ch * rows2 * 2)?, dev.alloc((kk - 1) * ch * 4)?);
+        it_put_bf(&x2b, &x2); it_put_f32(&st2b, &st2); it_put_bf(&statb, &stat); it_put_bf(&dynb, &dynw);
+        let (x2, stat, dynw) = (it_get_bf(&x2b, x2.len()), it_get_bf(&statb, stat.len()), it_get_bf(&dynb, dynw.len()));
+        let p = k.begin()?;
+        k.sconv_dyn(&p, kernels::View::new(&x2b), kernels::View::new(&st2b), kernels::View::new(&statb), kernels::View::new(&dynb),
+                    kernels::View::new(&y2b), kernels::View::new(&n2b), ch, rows2, heads, (2.0 * kk as f32 + 1.0).sqrt())?;
+        p.finish()?;
+        let mut want = vec![0f32; ch * rows2];
+        for cc in 0..ch { let h = cc / (ch / heads);
+            for t in 0..rows2 { let mut acc = 0f32;
+                for lag in 0..kk { let tm = t as i64 - lag as i64;
+                    let v = if tm < 0 { st2[(tm + kk as i64 - 1) as usize * ch + cc] } else { x2[tm as usize * ch + cc] };
+                    acc += (stat[lag * ch + cc] + dynw[t * heads * kk + h * kk + lag]) * v; }
+                want[t * ch + cc] = f32::from_bits((it_bf((acc + x2[t * ch + cc]) / (2.0 * kk as f32 + 1.0).sqrt()) as u32) << 16); } }
+        ok &= compare("sconv_dyn", &it_get_bf(&y2b, ch * rows2), &it_round(&want), 1e-3);
+    }
+
+    // ---- relative band table + additive mask (sliding and global/tau) ----
+    {
+        let (heads, rows, drel, ext, keys) = (4usize, 2usize, 16usize, 64usize, 40usize);
+        let r: Vec<f32> = (0..rows * heads * drel).map(|_| it_rng(&mut s)).collect();
+        let proj: Vec<f32> = (0..drel * ext).map(|_| it_rng(&mut s)).collect();
+        let sink: Vec<f32> = (0..rows * heads).map(|_| it_rng(&mut s) * 3.0).collect();
+        let (rb, pb, bb, skb, mb, mb2) = (dev.alloc(rows * heads * drel * 2)?, dev.alloc(drel * ext * 2)?, dev.alloc(heads * rows * ext * 4)?,
+                                            dev.alloc(rows * heads * 2)?, dev.alloc(heads * rows * (keys + 1) * 4)?, dev.alloc(heads * rows * (keys + 1) * 4)?);
+        it_put_bf(&rb, &r); it_put_bf(&pb, &proj); it_put_bf(&skb, &sink);
+        let (r, proj, sink) = (it_get_bf(&rb, r.len()), it_get_bf(&pb, proj.len()), it_get_bf(&skb, sink.len()));
+        let qoff = 20i32;
+        let p = k.begin()?;
+        k.band_proj(&p, kernels::View::new(&rb), kernels::View::new(&pb), kernels::View::new(&bb), heads, rows, drel, ext)?;
+        k.band_mask(&p, kernels::View::new(&bb), kernels::View::new(&skb), kernels::View::new(&mb), heads, rows, keys, ext, qoff, 0, Some((0.1, 8192.0)))?;
+        k.band_mask(&p, kernels::View::new(&bb), kernels::View::new(&skb), kernels::View::new(&mb2), heads, rows, keys, ext, qoff, 16, None)?;
+        p.finish()?;
+        let mut band = vec![0f32; heads * rows * ext];
+        for h in 0..heads { for i in 0..rows { for d in 0..ext {
+            band[(h * rows + i) * ext + d] = (0..drel).map(|j| r[(i * heads + h) * drel + j] * proj[j * ext + d]).sum(); } } }
+        let got = it_get_f32(&bb, band.len());
+        ok &= compare("band_proj", &got, &band, 1e-5);
+        let build = |sliding: usize, tau: bool| -> Vec<f32> {
+            let mut m = vec![0f32; heads * rows * (keys + 1)];
+            for h in 0..heads { for i in 0..rows { for j in 0..=keys {
+                if j == keys { m[(h * rows + i) * (keys + 1) + j] = sink[i * heads + h]; continue; }
+                let dist = qoff + i as i32 - j as i32;
+                let mut v = if dist < 0 || (sliding > 0 && dist >= sliding as i32) { -1e30f32 }
+                    else if (dist as usize) < ext { band[(h * rows + i) * ext + dist as usize] } else { 0.0 };
+                if tau { let t = 1.0 + 0.1 * (((qoff + i as i32 + 1) as f32) / 8192.0).max(1.0).ln(); if v > -1e29 { v *= t; } }
+                m[(h * rows + i) * (keys + 1) + j] = v; } } }
+            m };
+        ok &= compare("band_mask_tau", &it_get_f32(&mb, heads * rows * (keys + 1)), &build(0, true), 1e-5);
+        ok &= compare("band_mask_win", &it_get_f32(&mb2, heads * rows * (keys + 1)), &build(16, false), 1e-5);
+    }
+
+    // ---- attention (GQA + additive mask + sink column) ----
+    {
+        let (rows, keys, cap) = (3usize, 24usize, 32usize);
+        let q: Vec<f32> = (0..rows * ik::HEADS * ik::HEAD_DIM).map(|_| it_rng(&mut s) * 2.0).collect();
+        let kc: Vec<f32> = (0..cap * ik::KV_HEADS * ik::HEAD_DIM).map(|_| it_rng(&mut s)).collect();
+        let vc: Vec<f32> = (0..cap * ik::KV_HEADS * ik::HEAD_DIM).map(|_| it_rng(&mut s)).collect();
+        let mask: Vec<f32> = (0..ik::HEADS * rows * (keys + 1)).map(|i| if i % (keys + 1) == keys { it_rng(&mut s) * 2.0 } else if i % 7 == 0 { -1e30 } else { it_rng(&mut s) * 0.5 }).collect();
+        let (qb, kb, vb, mb, ob) = (dev.alloc(q.len() * 2)?, dev.alloc(kc.len() * 2)?, dev.alloc(vc.len() * 2)?, dev.alloc(mask.len() * 4)?, dev.alloc(q.len() * 2)?);
+        it_put_bf(&qb, &q); it_put_bf(&kb, &kc); it_put_bf(&vb, &vc); it_put_f32(&mb, &mask);
+        let (q, kc, vc) = (it_get_bf(&qb, q.len()), it_get_bf(&kb, kc.len()), it_get_bf(&vb, vc.len()));
+        let scale = (ik::HEAD_DIM as f32).powf(-0.5);
+        let p = k.begin()?;
+        k.attn(&p, kernels::View::new(&qb), kernels::View::new(&kb), kernels::View::new(&vb), kernels::View::new(&mb), kernels::View::new(&ob), rows, keys, scale)?;
+        p.finish()?;
+        let mut want = vec![0f32; q.len()];
+        for i in 0..rows { for h in 0..ik::HEADS { let kvh = h / (ik::HEADS / ik::KV_HEADS);
+            let mut sc = vec![0f32; keys + 1];
+            for j in 0..=keys {
+                let dot: f32 = if j < keys { (0..ik::HEAD_DIM).map(|d| q[(i * ik::HEADS + h) * ik::HEAD_DIM + d] * kc[(j * ik::KV_HEADS + kvh) * ik::HEAD_DIM + d]).sum::<f32>() * scale } else { 0.0 };
+                sc[j] = dot + mask[(h * rows + i) * (keys + 1) + j]; }
+            let mx = sc.iter().cloned().fold(-f32::INFINITY, f32::max);
+            let w: Vec<f32> = sc.iter().map(|x| (x - mx).exp()).collect();
+            let z: f32 = w.iter().sum();
+            for d in 0..ik::HEAD_DIM {
+                let mut o = 0f32;
+                for j in 0..keys { o += w[j] * vc[(j * ik::KV_HEADS + kvh) * ik::HEAD_DIM + d]; }
+                want[(i * ik::HEADS + h) * ik::HEAD_DIM + d] = o / z; } } }
+        ok &= compare("attn", &it_get_bf(&ob, q.len()), &it_round(&want), 1e-3);
+    }
+
+    // ---- attention residual / message bank / loop controller ----
+    {
+        let (n, qn, h) = (3usize, 3usize, ik::H);
+        let st: Vec<f32> = (0..n * h).map(|_| it_rng(&mut s)).collect();
+        let qv: Vec<f32> = (0..qn * h).map(|_| it_rng(&mut s)).collect();
+        let (stb, qb, ob) = (dev.alloc(n * h * 2)?, dev.alloc(qn * h * 4)?, dev.alloc(qn * h * 4)?);
+        it_put_bf(&stb, &st); it_put_f32(&qb, &qv);
+        let st = it_get_bf(&stb, st.len());
+        let p = k.begin()?;
+        let sb = |s: usize| kernels::View { buf: &stb, offset: s * ik::H * 2 };
+        k.attn_res(&p, &[sb(0), sb(1)], sb(2), kernels::View::new(&qb), kernels::View::new(&ob), qn, 1e-6)?;
+        p.finish()?;
+        let mix = |n: usize, qn: usize| -> Vec<f32> {
+            let mut out = vec![0f32; qn * h];
+            let rms: Vec<f32> = (0..n).map(|s| (1..=h).map(|i| st[s * h + i - 1] * st[s * h + i - 1]).sum::<f32>().mul_add(1.0 / h as f32, 1e-6).sqrt().recip()).collect();
+            for q in 0..qn { let sc: Vec<f32> = (0..n).map(|s| (0..h).map(|i| st[s * h + i] * rms[s] * qv[q * h + i]).sum::<f32>() * (h as f32).powf(-0.5)).collect();
+                let mx = sc.iter().cloned().fold(-f32::INFINITY, f32::max);
+                let w: Vec<f32> = sc.iter().map(|x| (x - mx).exp()).collect(); let z: f32 = w.iter().sum();
+                for i in 0..h { out[q * h + i] = (0..n).map(|s| w[s] / z * st[s * h + i] * rms[s]).sum(); } }
+            out };
+        ok &= compare("attn_res", &it_get_f32(&ob, qn * h), &mix(n, qn), 1e-4);
+
+        let (mb, mout) = (dev.alloc(qn * h * 4)?, dev.alloc(qn * h * 4)?);
+        it_put_f32(&mb, &qv);
+        let p = k.begin()?;
+        k.msg_bank(&p, &[sb(0), sb(1)], sb(2), kernels::View::new(&mb), kernels::View::new(&mout), qn, 1e-6)?;
+        p.finish()?;
+        ok &= compare("msg_bank", &it_get_f32(&mout, qn * h), &mix(n, qn), 1e-4);
+
+        let rank = 64usize;
+        let x: Vec<f32> = (0..h).map(|_| it_rng(&mut s)).collect();
+        let msg: Vec<f32> = (0..h).map(|_| it_rng(&mut s)).collect();
+        let down: Vec<f32> = (0..2 * h * rank).map(|_| it_rng(&mut s) * 0.01).collect();
+        let gf: Vec<f32> = (0..rank * 2 * h).map(|_| it_rng(&mut s) * 0.01).collect();
+        let (x2, m2, db, gb, lob) = (dev.alloc(h * 4)?, dev.alloc(h * 4)?, dev.alloc(down.len() * 4)?, dev.alloc(gf.len() * 4)?, dev.alloc(h * 4)?);
+        it_put_f32(&x2, &x); it_put_f32(&m2, &msg); it_put_f32(&db, &down); it_put_f32(&gb, &gf);
+        let p = k.begin()?;
+        k.loop_ctl(&p, kernels::View::new(&x2), kernels::View::new(&m2), kernels::View::new(&db), kernels::View::new(&gb), kernels::View::new(&lob), rank)?;
+        p.finish()?;
+        let rx = (x.iter().map(|v| v * v).sum::<f32>() / h as f32 + 1e-6).sqrt().recip();
+        let rm = (msg.iter().map(|v| v * v).sum::<f32>() / h as f32 + 1e-6).sqrt().recip();
+        let hid: Vec<f32> = (0..rank).map(|r| (0..2 * h).map(|i| if i < h { x[i] * rx } else { msg[i - h] * rm } * down[i * rank + r]).sum()).collect();
+        let want: Vec<f32> = (0..h).map(|i| { let gain: f32 = (0..rank).map(|r| hid[r] * gf[r * 2 * h + i]).sum();
+            let forget: f32 = (0..rank).map(|r| hid[r] * gf[r * 2 * h + h + i]).sum();
+            (1.0 - forget.tanh()) * x[i] + gain.tanh() * msg[i] }).collect();
+        ok &= compare("loop_ctl", &it_get_f32(&lob, h), &want, 1e-4);
+    }
+
+    // ---- router ----
+    {
+        let (e, topk, rs) = (ik::MOE_EXPERTS, ik::MOE_TOPK, 8.0f32);
+        let x: Vec<f32> = (0..ik::H).map(|_| it_rng(&mut s)).collect();
+        let w: Vec<f32> = (0..e * ik::H).map(|_| it_rng(&mut s) * 0.05).collect();
+        let bias: Vec<f32> = (0..e).map(|_| it_rng(&mut s) * 0.1).collect();
+        let (xb, wb, bb, ib, tb) = (dev.alloc(ik::H * 2)?, dev.alloc(w.len() * 4)?, dev.alloc(e * 4)?, dev.alloc(topk * 4)?, dev.alloc(topk * 4)?);
+        it_put_bf(&xb, &x); it_put_f32(&wb, &w); it_put_f32(&bb, &bias);
+        let x = it_get_bf(&xb, x.len());
+        let p = k.begin()?;
+        k.router(&p, kernels::View::new(&xb), kernels::View::new(&wb), kernels::View::new(&bb), kernels::View::new(&ib), kernels::View::new(&tb), e, topk, rs)?;
+        p.finish()?;
+        let sc: Vec<f32> = (0..e).map(|j| { let d: f32 = (0..ik::H).map(|i| x[i] * w[j * ik::H + i]).sum(); 1.0 / (1.0 + (-d).exp()) }).collect();
+        let mut taken = vec![false; e];
+        let (mut wi, mut wi_want) = (Vec::new(), Vec::new());
+        for _ in 0..topk { let mut best = 0; let mut bv = -f32::INFINITY;
+            for j in 0..e { if !taken[j] && sc[j] + bias[j] > bv { bv = sc[j] + bias[j]; best = j; } }
+            taken[best] = true; wi.push(best as i32); wi_want.push(sc[best]); }
+        let sum: f32 = wi_want.iter().sum();
+        let wi_want: Vec<f32> = wi_want.iter().map(|v| v / sum * rs).collect();
+        let got_i = it_get_i32(&ib, topk);
+        println!("  {} router   n={:<7} inds {:?}", if got_i == wi { "OK " } else { "BAD" }, topk, got_i);
+        ok &= got_i == wi;
+        ok &= compare("router_w", &it_get_f32(&tb, topk), &wi_want, 1e-5);
+    }
+
+    // ---- routed experts: nvfp4 and mxfp8 (decode must agree with weights::fp_quant) ----
+    for (name, fmt) in [("nvfp4", ik::ExpertFmt::NvFp4), ("mxfp8", ik::ExpertFmt::MxFp8)] {
+        let (experts, inter, kk, pairs, topk) = (4usize, 64usize, 128usize, 3usize, 2usize);
+        let (bits, gs) = (fmt.bits() as usize, fmt.group() as usize);
+        let n13 = 2 * inter;
+        let (w13_len, s13_len, w2_len, s2_len) = (experts * n13 * kk * bits / 32, experts * n13 * kk / gs, experts * ik::H * inter * bits / 32, experts * ik::H * inter / gs);
+        let scale_byte = |i: usize| match fmt { ik::ExpertFmt::NvFp4 => (0x70 + (i % 14)) as u8, _ => (120 + (i % 8)) as u8 };
+        let w13: Vec<u32> = (0..w13_len).map(|i| (i as u32).wrapping_mul(2654435761) >> 8).collect();
+        let s13: Vec<u8> = (0..s13_len).map(scale_byte).collect();
+        let gs13: Vec<f32> = (0..experts).map(|e| 0.05 + 0.02 * e as f32).collect();
+        let mask_codes = |w: u32| if let ik::ExpertFmt::MxFp8 = fmt { w & 0x7e7e7e7e } else { w };
+        let w13: Vec<u32> = w13.iter().map(|w| mask_codes(*w)).collect();
+        let w2: Vec<u32> = (0..w2_len).map(|i| mask_codes((i as u32).wrapping_mul(40503) >> 7)).collect();
+        let s2: Vec<u8> = (0..s2_len).map(scale_byte).collect();
+        let gs2: Vec<f32> = (0..experts).map(|e| 0.05 + 0.02 * e as f32).collect();
+        let x: Vec<f32> = (0..pairs.div_ceil(topk) * kk).map(|_| it_rng(&mut s)).collect();
+        let inds: Vec<i32> = (0..pairs).map(|i| ((i * 7 + 1) % experts) as i32).collect();
+        // decode on the CPU with the already-verified Rust decoders
+        let (mut d13, mut d2) = (vec![0f32; experts * n13 * kk], vec![0f32; experts * ik::H * inter]);
+        for e in 0..experts {
+            let per13 = n13 * kk * bits / 32;
+            let codes: Vec<u8> = w13[e * per13..(e + 1) * per13].iter().flat_map(|b| b.to_le_bytes()).collect();
+            let sc = &s13[e * n13 * kk / gs..(e + 1) * n13 * kk / gs];
+            let out = &mut d13[e * n13 * kk..(e + 1) * n13 * kk];
+            match fmt { ik::ExpertFmt::NvFp4 => weights::fp_quant::dequantize_nvfp4(&codes, sc, gs13[e], n13, kk, out),
+                        _ => weights::fp_quant::dequantize_mxfp8(&codes, sc, n13, kk, out) }
+            let per2 = ik::H * inter * bits / 32;
+            let codes: Vec<u8> = w2[e * per2..(e + 1) * per2].iter().flat_map(|b| b.to_le_bytes()).collect();
+            let sc = &s2[e * ik::H * inter / gs..(e + 1) * ik::H * inter / gs];
+            let out = &mut d2[e * ik::H * inter..(e + 1) * ik::H * inter];
+            match fmt { ik::ExpertFmt::NvFp4 => weights::fp_quant::dequantize_nvfp4(&codes, sc, gs2[e], ik::H, inter, out),
+                        _ => weights::fp_quant::dequantize_mxfp8(&codes, sc, ik::H, inter, out) }
+        }
+        let (act, y, w13b, s13b, g13b, w2b, s2b, g2b, indb, xb) = (dev.alloc(pairs * inter * 2)?, dev.alloc(pairs * ik::H * 2)?,
+            dev.alloc(w13.len() * 4)?, dev.alloc(s13.len())?, dev.alloc(gs13.len() * 4)?, dev.alloc(w2.len() * 4)?, dev.alloc(s2.len())?, dev.alloc(gs2.len() * 4)?,
+            dev.alloc(pairs * 4)?, dev.alloc(x.len() * 2)?);
+        it_put_u32(&w13b, &w13); it_put_u8(&s13b, &s13); it_put_f32(&g13b, &gs13);
+        it_put_u32(&w2b, &w2); it_put_u8(&s2b, &s2); it_put_f32(&g2b, &gs2);
+        it_put_i32(&indb, &inds); it_put_bf(&xb, &x);
+        let x = it_get_bf(&xb, x.len());
+        let p = k.begin()?;
+        k.moe_act(&p, fmt, kernels::View::new(&xb), kernels::View::new(&w13b), kernels::View::new(&s13b), Some(kernels::View::new(&g13b)),
+                  kernels::View::new(&indb), kernels::View::new(&act), inter, kk, pairs, topk, 4.0, 25.0)?;
+        k.moe_down(&p, fmt, kernels::View::new(&act), kernels::View::new(&w2b), kernels::View::new(&s2b), Some(kernels::View::new(&g2b)),
+                   kernels::View::new(&indb), kernels::View::new(&y), ik::H, inter, pairs, topk)?;
+        p.finish()?;
+        let mut want_act = vec![0f32; pairs * inter];
+        let mut want_y = vec![0f32; pairs * ik::H];
+        for pair in 0..pairs {
+            let e = inds[pair] as usize;
+            let xr = &x[(pair / topk) * kk..(pair / topk + 1) * kk];
+            let mut a = vec![0f32; inter];
+            for i in 0..inter {
+                let g: f32 = (0..kk).map(|k| xr[k] * d13[e * n13 * kk + 2 * i * kk + k]).sum();
+                let u: f32 = (0..kk).map(|k| xr[k] * d13[e * n13 * kk + (2 * i + 1) * kk + k]).sum();
+                let (g, u) = (f32::from_bits((it_bf(g) as u32) << 16), f32::from_bits((it_bf(u) as u32) << 16));
+                a[i] = (g / 4.0).tanh() * 4.0 * (1.0 / (1.0 + (-g).exp())) * ((u / 25.0).tanh() * 25.0);
+                want_act[pair * inter + i] = f32::from_bits((it_bf(a[i]) as u32) << 16);
+            }
+            for n in 0..ik::H {
+                let s: f32 = (0..inter).map(|i| want_act[pair * inter + i] * d2[e * ik::H * inter + n * inter + i]).sum();
+                want_y[pair * ik::H + n] = f32::from_bits((it_bf(s) as u32) << 16);
+            }
+        }
+        ok &= compare(&format!("moe_act_{name}"), &it_get_bf(&act, pairs * inter), &want_act, 6e-3);
+        ok &= compare(&format!("moe_down_{name}"), &it_get_bf(&y, pairs * ik::H), &want_y, 6e-3);
+
+        // combine
+        let (cb, wb) = (dev.alloc(pairs.div_ceil(topk) * ik::H * 2)?, dev.alloc(pairs * 4)?);
+        let wts: Vec<f32> = (0..pairs).map(|_| it_rng(&mut s).abs()).collect();
+        it_put_f32(&wb, &wts);
+        let p = k.begin()?;
+        k.moe_combine(&p, kernels::View::new(&y), kernels::View::new(&wb), kernels::View::new(&cb), pairs / topk, topk)?;
+        p.finish()?;
+        let mut want = vec![0f32; pairs / topk * ik::H];
+        for t in 0..pairs / topk { for i in 0..ik::H {
+            let s: f32 = (0..topk).map(|r| wts[t * topk + r] * want_y[(t * topk + r) * ik::H + i]).sum();
+            want[t * ik::H + i] = f32::from_bits((it_bf(s) as u32) << 16); } }
+        ok &= compare(&format!("moe_combine_{name}"), &it_get_bf(&cb, pairs / topk * ik::H), &want, 6e-3);
+    }
+
+    // ---- head soft cap ----
+    {
+        let n = 1000usize;
+        let x: Vec<f32> = (0..n).map(|_| it_rng(&mut s) * 60.0).collect();
+        let (xb, yb) = (dev.alloc(n * 2)?, dev.alloc(n * 2)?);
+        it_put_bf(&xb, &x);
+        let p = k.begin()?;
+        k.softcap_slice(&p, kernels::View::new(&xb), kernels::View::new(&yb), n)?;
+        p.finish()?;
+        let want: Vec<f32> = x.iter().map(|v| (v / 30.0).tanh() * 30.0).collect();
+        ok &= compare("softcap", &it_get_bf(&yb, n), &it_round(&want), 6e-3);
+    }
+
+    if ok { println!("inkling-test: all kernels match their CPU reference"); Ok(()) } else { Err("inkling-test: kernel mismatch".into()) }
+}
+
+/// `bozenai inkling-load <model>`: open a real Inkling 2 checkpoint and resolve every tensor the model module needs.
+fn inkling_load(model: PathBuf) -> Result<(), String> {
+    let dev = metal_rt::Device::new()?;
+    let st = open_model(&model, &dev)?;
+    let m = arch::inkling2::Model::load(&st)?;
+    let sched = arch::inkling2::schedule();
+    println!("{}: {} layers, {} visits (core {}..{} x{})", model.display(), m.layers.len(), sched.len(),
+             arch::inkling2::LOOP_CORE.0, arch::inkling2::LOOP_CORE.1, arch::inkling2::LOOP_PASSES);
+    println!("  embed {}x{} ({} bit g{})  lm_head {}x{}  vocab {} / {}", m.embed.n, m.embed.k, m.embed.bits, m.embed.group_size,
+             m.lm_head.n, m.lm_head.k, arch::inkling2::VOCAB, arch::inkling2::UNPADDED);
+    let (mut nv, mut mx8, mut local, mut global, mut looped) = (0, 0, 0, 0, 0);
+    for (i, l) in m.layers.iter().enumerate() {
+        match l.experts.fmt { kernels::inkling2::ExpertFmt::NvFp4 => nv += 1, _ => mx8 += 1 }
+        match &l.attn { arch::inkling2::Attn::Local { .. } => local += 1, _ => global += 1 }
+        if l.loop_down.is_some() { looped += 1; }
+        if i < 3 || i == arch::inkling2::LOOP_CORE.0 || i == arch::inkling2::LOOP_CORE.1 - 1 || i == 23 {
+            let (kind, proj) = match &l.attn { arch::inkling2::Attn::Local { in_proj, .. } => ("sliding", format!("in_proj {}x{}", in_proj.n, in_proj.k)),
+                                                                arch::inkling2::Attn::Global { q_proj, .. } => ("global ", format!("q {}x{}", q_proj.n, q_proj.k)) };
+            println!("  L{i:>2} {kind} {proj:<22} o_proj {}x{}  experts {:?} inter {}  attn_q {:?} loop {}",
+                     l.o_proj.n, l.o_proj.k, l.experts.fmt, arch::inkling2::INTER, l.attn_query.is_some(), l.loop_down.is_some());
+        }
+    }
+    println!("  {local} sliding + {global} global attention layers; experts: {nv} nvfp4, {mx8} mxfp8; {looped} loop layers");
+
+    // ---- kernel spot checks on the real weights: one projection and one row slice ----
+    let mut k = kernels::inkling2::Kernels::new(dev.clone());
+    let x: Vec<f32> = (0..3072).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+    let hh = arch::inkling2::H;
+    let xnorm: Vec<f32> = (0..hh).map(|i| ((i * 53 % 97) as f32 - 48.0) / 48.0).collect();
+    let (xb, nb, yb, gb, gb2) = (dev.alloc(3072 * 2)?, dev.alloc(hh * 2)?, dev.alloc(2304 * 2)?, dev.alloc(3072 * 2)?, dev.alloc(3072 * 2)?);
+    it_put_bf(&xb, &x);
+    it_put_bf(&nb, &xnorm);
+    let p = k.begin()?;
+    k.qmv(&p, kernels::inkling2::default_qmv_cfg(2304, 3072), &m.layers[0].o_proj, 1, kernels::View::new(&xb), kernels::View::new(&yb))?;
+    match &m.layers[0].attn {
+        arch::inkling2::Attn::Local { in_proj, .. } => {
+            k.qmv(&p, kernels::inkling2::default_qmv_cfg(3072, hh), &arch::inkling2::test_slice(in_proj, 5504, 3072), 1,
+                  kernels::View::new(&nb), kernels::View::new(&gb))?;
+            k.qmv(&p, kernels::inkling2::default_qmv_cfg(3072, hh), &arch::inkling2::test_slice(in_proj, 0, 3072), 1,
+                  kernels::View::new(&nb), kernels::View::new(&gb2))?;
+        }
+        _ => {}
+    }
+    p.finish()?;
+    let cpu = |name: &str, n: usize, kk: usize| -> Vec<f32> {
+        let raw = st.ck.bytes(&st.ck.tensors[&format!("{name}.weight")]).to_vec();
+        let sv: Vec<u16> = st.ck.bytes(&st.ck.tensors[&format!("{name}.scales")]).chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let bv: Vec<u16> = st.ck.bytes(&st.ck.tensors[&format!("{name}.biases")]).chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        weights::mlx_quant::dequantize(&weights::mlx_quant::Quantized { w: raw, scales: sv, biases: bv }, n, kk, 8, 64)
+    };
+    let dot = |w: &[f32], row: usize, xin: &[f32]| -> f32 { w[row * xin.len()..(row + 1) * xin.len()].iter().zip(xin).map(|(a, b)| a * b).sum() };
+    let ow = cpu("model.layers.0.attn.o_proj", 2304, 3072);
+    let want: Vec<f32> = (0..2304).map(|r| dot(&ow, r, &x)).collect();
+    compare("o_proj (real weights)", &it_get_bf(&yb, 2304), &want, 1e-2);
+    let iw = cpu("model.layers.0.attn.in_proj", 8600, hh);
+    let want_gate: Vec<f32> = (0..3072).map(|r| dot(&iw, 5504 + r, &xnorm)).collect();
+    compare("in_proj gate slice", &it_get_bf(&gb, 3072), &want_gate, 1e-2);
+    let want_q: Vec<f32> = (0..3072).map(|r| dot(&iw, r, &xnorm)).collect();
+    compare("in_proj q slice", &it_get_bf(&gb2, 3072), &want_q, 1e-2);
+
+    // ---- routed experts on the real layer-0 weights (nvfp4) ----
+    {
+        let e0 = &m.layers[0].experts;
+        let ik = kernels::inkling2::MOE_TOPK;
+        let xv: Vec<f32> = it_get_bf(&nb, hh);
+        let (ib, tb, ab, rb2, mb2) = (dev.alloc(ik * 4)?, dev.alloc(ik * 4)?, dev.alloc(ik * 1152 * 2)?, dev.alloc(ik * hh * 2)?, dev.alloc(hh * 2)?);
+        let p = k.begin()?;
+        k.router(&p, kernels::View::new(&nb), m.layers[0].router_w, m.layers[0].router_b, kernels::View::new(&ib), kernels::View::new(&tb), 128, ik, 8.0)?;
+        k.moe_act(&p, e0.fmt, kernels::View::new(&nb), e0.w13, e0.s13, e0.g13, kernels::View::new(&ib), kernels::View::new(&ab), 1152, hh, ik, ik, 4.0, 25.0)?;
+        k.moe_down(&p, e0.fmt, kernels::View::new(&ab), e0.w2, e0.s2, e0.g2, kernels::View::new(&ib), kernels::View::new(&rb2), hh, 1152, ik, ik)?;
+        k.moe_combine(&p, kernels::View::new(&rb2), kernels::View::new(&tb), kernels::View::new(&mb2), 1, ik)?;
+        p.finish()?;
+        // CPU: route, then two decoded experts
+        let rw: Vec<f32> = st.ck.bytes(&st.ck.tensors["model.layers.0.mlp.router_weight"]).chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        let rb: Vec<f32> = st.ck.bytes(&st.ck.tensors["model.layers.0.mlp.router_bias"]).chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        let sc: Vec<f32> = (0..128).map(|j| { let d: f32 = (0..hh).map(|i| xv[i] * rw[j * hh + i]).sum(); 1.0 / (1.0 + (-d).exp()) }).collect();
+        let mut taken = vec![false; 128];
+        let (mut wi, mut wv) = (Vec::new(), Vec::new());
+        for _ in 0..ik { let mut b = 0; let mut bv = -f32::INFINITY;
+            for j in 0..128 { if !taken[j] && sc[j] + rb[j] > bv { bv = sc[j] + rb[j]; b = j; } }
+            taken[b] = true; wi.push(b as i32); wv.push(sc[b]); }
+        let zs: f32 = wv.iter().sum();
+        let wv: Vec<f32> = wv.iter().map(|v| v / zs * 8.0).collect();
+        let got_i = it_get_i32(&ib, ik);
+        println!("  {} router on real weights: {:?}", if got_i == wi { "OK " } else { "BAD" }, got_i);
+        let w13 = st.ck.bytes(&st.ck.tensors["model.layers.0.mlp.experts.w13.weight"]).to_vec();
+        let s13 = st.ck.bytes(&st.ck.tensors["model.layers.0.mlp.experts.w13.scales"]).to_vec();
+        let g13: Vec<f32> = st.ck.bytes(&st.ck.tensors["model.layers.0.mlp.experts.w13.global_scale"]).chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        let w2 = st.ck.bytes(&st.ck.tensors["model.layers.0.mlp.experts.w2.weight"]).to_vec();
+        let s2v = st.ck.bytes(&st.ck.tensors["model.layers.0.mlp.experts.w2.scales"]).to_vec();
+        let g2: Vec<f32> = st.ck.bytes(&st.ck.tensors["model.layers.0.mlp.experts.w2.global_scale"]).chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        let bfr = |x: f32| f32::from_bits((weights::mlx_quant::bf16(x) as u32) << 16);
+        let (per13, per2) = (2304 * hh / 2, hh * 1152 / 2);   // bytes per expert (4-bit)
+        let mut want = vec![0f32; hh];
+        for (r, &e) in wi.iter().enumerate() {
+            let e = e as usize;
+            let mut d13 = vec![0f32; 2304 * hh];
+            let codes: Vec<u8> = w13[e * per13..(e + 1) * per13].to_vec();
+            weights::fp_quant::dequantize_nvfp4(&codes, &s13[e * 2304 * hh / 16..(e + 1) * 2304 * hh / 16], g13[e], 2304, hh, &mut d13);
+            let mut a = vec![0f32; 1152];
+            for i in 0..1152 {
+                let g: f32 = (0..hh).map(|c| xv[c] * d13[2 * i * hh + c]).sum();
+                let u: f32 = (0..hh).map(|c| xv[c] * d13[(2 * i + 1) * hh + c]).sum();
+                let (g, u) = (bfr(g), bfr(u));
+                a[i] = bfr((g / 4.0).tanh() * 4.0 * (1.0 / (1.0 + (-g).exp())) * ((u / 25.0).tanh() * 25.0));
+            }
+            let mut d2 = vec![0f32; hh * 1152];
+            let codes: Vec<u8> = w2[e * per2..(e + 1) * per2].to_vec();
+            weights::fp_quant::dequantize_nvfp4(&codes, &s2v[e * hh * 1152 / 16..(e + 1) * hh * 1152 / 16], g2[e], hh, 1152, &mut d2);
+            for n in 0..hh { let s: f32 = (0..1152).map(|c| a[c] * d2[n * 1152 + c]).sum(); want[n] += wv[r] * bfr(s); }
+        }
+        compare("moe combine (real weights)", &it_get_bf(&mb2, hh), &want, 2e-2);
+    }
+    // ---- embedding, short conv, and the attention sub-block on real layer-0 weights ----
+    {
+        let bf32 = |x: f32| f32::from_bits((weights::mlx_quant::bf16(x) as u32) << 16);
+        let row = |name: &str, r: usize, kk: usize| -> Vec<f32> {
+            let raw = st.ck.bytes(&st.ck.tensors[&format!("{name}.weight")]);
+            let sc = st.ck.bytes(&st.ck.tensors[&format!("{name}.scales")]);
+            let bi = st.ck.bytes(&st.ck.tensors[&format!("{name}.biases")]);
+            let gpr = kk / 64;
+            (0..kk).map(|i| {
+                let g = i / 64;
+                let s = f32::from_bits((u16::from_le_bytes([sc[(r * gpr + g) * 2], sc[(r * gpr + g) * 2 + 1]]) as u32) << 16);
+                let b = f32::from_bits((u16::from_le_bytes([bi[(r * gpr + g) * 2], bi[(r * gpr + g) * 2 + 1]]) as u32) << 16);
+                bf32(s * raw[r * kk + i] as f32 + b)
+            }).collect()
+        };
+        let tokb = dev.alloc(4)?; let eb = dev.alloc(hh * 2)?;
+        it_put_u32(&tokb, &[21u32]);
+        let p = k.begin()?;
+        k.embed8(&p, &m.embed, kernels::View::new(&tokb), kernels::View::new(&eb), 1)?;
+        p.finish()?;
+        compare("embed8 (real weights)", &it_get_bf(&eb, hh), &row("model.embed", 21, hh), 1e-6);
+
+        // short conv, one token from a zero state: (w[3]*x + x) / sqrt(5)
+        let cvw: Vec<f32> = st.ck.bytes(&st.ck.tensors["model.layers.0.attn.k_conv"]).chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect();
+        let zero = dev.alloc(3 * 1024 * 4)?;
+        let (cb, nb2, xin) = (dev.alloc(1024 * 2)?, dev.alloc(3 * 1024 * 4)?, dev.alloc(1024 * 2)?);
+        let xs: Vec<f32> = (0..1024).map(|i| ((i * 71 % 89) as f32 - 44.0) / 44.0).collect();
+        it_put_bf(&xin, &xs);
+        let p = k.begin()?;
+        k.sconv(&p, kernels::View::new(&xin), kernels::View::new(&zero), m.layers[0].attn_sconv_w(), None,
+                kernels::View::new(&cb), kernels::View::new(&nb2), 1024, 1, 5f32.sqrt())?;
+        p.finish()?;
+        let want: Vec<f32> = (0..1024).map(|c| bf32(want_conv(&cvw, &xs, c))).collect();
+        compare("sconv (real weights)", &it_get_bf(&cb, 1024), &want, 1e-6);
+
+        // ---- full attention sub-block, layer 0, one token: band, mask, sink, attention ----
+        {
+            let l0 = &m.layers[0];
+            let (iq, nq, pq2, pk2, pv2, pr2, pg, ps, k2b, v2b, r2b, band, msk, ob) = (dev.alloc(hh * 2)?, dev.alloc(hh * 2)?,
+                dev.alloc(3072 * 2)?, dev.alloc(1024 * 2)?, dev.alloc(1024 * 2)?, dev.alloc(384 * 2)?, dev.alloc(3072 * 2)?, dev.alloc(24 * 2)?,
+                dev.alloc(1024 * 2)?, dev.alloc(1024 * 2)?, dev.alloc(384 * 2)?, dev.alloc(24 * 1024 * 4)?, dev.alloc(24 * 2 * 4)?, dev.alloc(3072 * 2)?);
+            let (zc, zn) = (dev.alloc(3 * 1024 * 4)?, dev.alloc(3 * 1024 * 4)?);
+            it_put_bf(&iq, &xnorm);
+            let (in_proj, k_conv, v_conv, norm_w) = match &l0.attn {
+                arch::inkling2::Attn::Local { in_proj, k_conv, v_conv, norm } => (*in_proj, *k_conv, *v_conv, *norm),
+                _ => unreachable!(),
+            };
+            let p = k.begin()?;
+            k.rmsnorm_f32(&p, kernels::View::new(&iq), norm_w, kernels::View::new(&nq), hh, 1, 1e-6)?;
+            fn vv(b: &metal_rt::Buffer) -> kernels::View<'_> { kernels::View::new(b) }
+            use kernels::inkling2 as kk;
+            k.qmv(&p, kk::default_qmv_cfg(3072, hh), &arch::inkling2::test_slice(&in_proj, 0, 3072), 1, vv(&nq), vv(&pq2))?;
+            k.qmv(&p, kk::default_qmv_cfg(1024, hh), &arch::inkling2::test_slice(&in_proj, 3072, 1024), 1, vv(&nq), vv(&pk2))?;
+            k.qmv(&p, kk::default_qmv_cfg(1024, hh), &arch::inkling2::test_slice(&in_proj, 4096, 1024), 1, vv(&nq), vv(&pv2))?;
+            k.qmv(&p, kk::default_qmv_cfg(384, hh), &arch::inkling2::test_slice(&in_proj, 5120, 384), 1, vv(&nq), vv(&pr2))?;
+            k.qmv(&p, kk::default_qmv_cfg(3072, hh), &arch::inkling2::test_slice(&in_proj, 5504, 3072), 1, vv(&nq), vv(&pg))?;
+            k.qmv(&p, kk::default_qmv_cfg(24, hh), &arch::inkling2::test_slice(&in_proj, 8576, 24), 1, vv(&nq), vv(&ps))?;
+            k.sconv(&p, vv(&pk2), vv(&zc), k_conv, None, vv(&k2b), vv(&zn), 1024, 1, 5f32.sqrt())?;
+            k.sconv(&p, vv(&pv2), vv(&zc), v_conv, None, vv(&v2b), vv(&zn), 1024, 1, 5f32.sqrt())?;
+            k.l2_clip(&p, vv(&pq2), Some(l0.q_scale), vv(&pq2), 128, 24, 22.627416)?;
+            k.l2_clip(&p, vv(&k2b), None, vv(&k2b), 128, 8, 22.627416)?;
+            k.rms_ng(&p, vv(&v2b), vv(&v2b), 128, 8, 1e-6)?;
+            k.l2_clip(&p, vv(&pr2), Some(l0.r_scale), vv(&r2b), 16, 24, 8.0)?;
+            k.band_proj(&p, vv(&r2b), l0.rel_proj, vv(&band), 24, 1, 16, 1024)?;
+            k.band_mask(&p, vv(&band), vv(&ps), vv(&msk), 24, 1, 1, 1024, 0, 1024, None)?;
+            k.attn(&p, vv(&pq2), vv(&k2b), vv(&v2b), vv(&msk), vv(&ob), 1, 1, (128f32).sqrt().recip())?;
+            p.finish()?;
+            let (q2, k2v, v2v, r2v, sk) = (it_get_bf(&pq2, 3072), it_get_bf(&k2b, 1024), it_get_bf(&v2b, 1024), it_get_bf(&r2b, 384), it_get_bf(&ps, 24));
+            let proj_f32: Vec<f32> = st.ck.bytes(&st.ck.tensors["model.layers.0.attn.rel_proj"]).chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect();
+            let mut want_mask = vec![0f32; 48];
+            for h in 0..24 {
+                let mut b = 0f32;
+                for d in 0..16 { b += r2v[h * 16 + d] * proj_f32[d * 1024]; }
+                want_mask[h * 2] = b;
+                want_mask[h * 2 + 1] = sk[h];
+            }
+            compare("band+sink mask (real)", &it_get_f32(&msk, 48), &want_mask, 2e-3);
+            let mut want = vec![0f32; 3072];
+            for h in 0..24 {
+                let kvh = h / 3;
+                let dot: f32 = (0..128).map(|d| q2[h * 128 + d] * k2v[kvh * 128 + d]).sum::<f32>() * (128f32).sqrt().recip();
+                let (a, b) = (dot + want_mask[h * 2], want_mask[h * 2 + 1]);
+                let m = a.max(b);
+                let (wa, wb) = ((a - m).exp(), (b - m).exp());
+                let z = wa + wb;
+                for d in 0..128 { want[h * 128 + d] = wa * v2v[kvh * 128 + d] / z; }
+            }
+            compare("attention out (real)", &it_get_bf(&ob, 3072), &it_round(&want), 2e-3);
+        }
+    }
+    Ok(())
 }
 
 fn main() {
@@ -4127,6 +4912,12 @@ fn run() -> Result<(), String> {
         Some("attn-test") => attn_test(arg(2, "bozenai attn-test <model_dir> <golden_dir>")?.into(), arg(3, "bozenai attn-test <model_dir> <golden_dir>")?.into()),
         Some("bench-attn") => bench_attn(arg(2, "bozenai bench-attn <model_dir>")?.into()),
         Some("bench-dispatch") => bench_dispatch(),
+        Some("batch-bench") => batch_bench(&a),
+        Some("vision-pre-test") => vision_pre_test(&a),
+        Some("vit-test") => vit_test(&a),
+        Some("bench-qmv-wide") => bench_qmv_wide(&a),
+        Some("inkling-test") => inkling_test(),
+        Some("inkling-load") => inkling_load(config::resolve_model(&a)?),
         Some("model-test") => model_test(arg(2, "bozenai model-test <model_dir> <oracle_dir> <prompt>")?.into(), arg(3, "bozenai model-test <model_dir> <oracle_dir> <prompt>")?.into(), arg(4, "bozenai model-test <model_dir> <oracle_dir> <prompt>")?),
         Some("layer-test") => layer_test(arg(2, "bozenai layer-test <model_dir> <oracle_dir> <prompt>")?.into(), arg(3, "bozenai layer-test <model_dir> <oracle_dir> <prompt>")?.into(), arg(4, "bozenai layer-test <model_dir> <oracle_dir> <prompt>")?),
         Some("tok-test") => tok_test(arg(2, "bozenai tok-test <model_dir> <oracle_dir>")?.into(), arg(3, "bozenai tok-test <model_dir> <oracle_dir>")?.into()),
@@ -4154,7 +4945,7 @@ fn run() -> Result<(), String> {
         Some("chat") => chat(&a),
         Some("bench-overlap") => bench_overlap(&a),
         Some("calib") => calib(&a),
-        Some("serve") => serve(&a),
+        Some("serve") => server::serve(&a),
         Some("bench-i8") => bench_i8(),
         Some("bench-dense-a8") => bench_dense_a8(arg(2, "bozenai bench-dense-a8 <model_dir>")?.into()),
         Some("chunk-test") => chunk_test(&a),

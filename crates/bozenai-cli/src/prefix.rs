@@ -21,6 +21,14 @@ pub static CACHE: Mutex<Option<PrefixCache>> = Mutex::new(None);
 pub fn enable(budget_gb: f64) { *CACHE.lock().unwrap() = Some(PrefixCache { entries: vec![], tick: 0, budget: (budget_gb * 1e9) as usize }); }
 pub fn disable() { *CACHE.lock().unwrap() = None; }
 pub fn enabled() -> bool { CACHE.lock().unwrap().is_some() }
+/// (entries, bytes held, budget bytes) for the serve dashboard; `None` while the cache is off.
+pub fn usage() -> Option<(usize, usize, usize)> {
+    let g = CACHE.lock().unwrap();
+    let pc = g.as_ref()?;
+    let bytes = pc.entries.iter().map(|e| e.kv.iter().map(|l| l.k.len() * 2 + l.raw.len() + l.pooled.len()).sum::<usize>()
+        + e.snaps.iter().map(|s| s.bytes()).sum::<usize>()).sum();
+    Some((pc.entries.len(), bytes, pc.budget))
+}
 
 fn cp(dst: *mut u8, src: *const u8, n: usize) { unsafe { std::ptr::copy_nonoverlapping(src, dst, n) } }
 fn bytes_of(b: &metal_rt::Buffer, n: usize) -> Vec<u8> { metal_rt::read_bytes(b, n).to_vec() }

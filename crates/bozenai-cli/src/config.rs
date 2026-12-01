@@ -33,6 +33,8 @@ thinking = false      # <think> reasoning before the answer
 reasoning_format = "separate"  # separate reasoning_content field or inline <think> tags
 max_tokens = 1024     # when a request does not set max_tokens
 prefix_cache_gb = 24  # prompt prefix cache (repeated system prompts / chat history); 0 disables
+concurrency = 1       # sequences decoded together (1..8); >1 uses the batched kernel set
+slot_ctx = 65536      # with concurrency > 1: context of each sequence slot (memory ~ concurrency x slot_ctx x 25 KB)
 
 [chat]
 ctx = 32768
@@ -179,16 +181,16 @@ pub fn flag(a: &[String], on: &str, off: &str, cmd: &str, key: &str, default: bo
 /// One variant per architecture, each with its own kernel set (`kernels::<arch>`), model module and pipeline
 /// namespace. Nothing a kernel set needs is shared with another one.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Arch { Qwen, Qwen35, Unsupported }
+pub enum Arch { Qwen, Qwen35, Inkling2, Unsupported }
 impl Arch {
     pub fn label(self) -> &'static str {
         match self {
-            Arch::Qwen | Arch::Qwen35 => "supported",
+            Arch::Qwen | Arch::Qwen35 | Arch::Inkling2 => "supported",
             Arch::Unsupported => "unsupported",
         }
     }
     /// Architectures with a `kernels::<arch>` set and an `engine::load` arm.
-    pub fn implemented(self) -> bool { matches!(self, Arch::Qwen | Arch::Qwen35) }
+    pub fn implemented(self) -> bool { matches!(self, Arch::Qwen | Arch::Qwen35 | Arch::Inkling2) }
 }
 
 /// Architecture and human-readable model type of a parsed `config.json`.
@@ -198,8 +200,26 @@ fn classify(c: &serde_json::Value) -> (Arch, String) {
         "qwen4_exp" => (Arch::Qwen, mt.into()),
         // the 27B text model: accept it only with the exact shape this engine's kernel set implements
         "qwen3_5" => if qwen35_shape_ok(&c["text_config"]) { (Arch::Qwen35, mt.into()) } else { (Arch::Unsupported, format!("{mt} (unexpected text_config shape)")) },
+        "inkling2_loop" => if inkling2_shape_ok(&c["text_config"]) { (Arch::Inkling2, mt.into()) } else { (Arch::Unsupported, format!("{mt} (unexpected text_config shape)")) },
         _ => (Arch::Unsupported, mt.into()),
     }
+}
+
+/// Shape gate for Inkling-2-Mini (looped MoE): refuse a checkpoint that is not the exact geometry the Inkling 2
+/// kernels will implement. See docs/inkling2.md for the layout these numbers come from.
+fn inkling2_shape_ok(t: &serde_json::Value) -> bool {
+    let n = |k: &str| t[k].as_u64();
+    let f = |k: &str| t[k].as_f64();
+    let loop_ok = (t["loop_config"]["core_start"].as_u64(), t["loop_config"]["core_end"].as_u64(),
+                   t["loop_config"]["num_passes"].as_u64(), t["loop_config"]["gate_rank"].as_u64())
+        == (Some(6), Some(18), Some(3), Some(64));
+    n("hidden_size") == Some(2304) && n("num_hidden_layers") == Some(24) && n("vocab_size") == Some(201024)
+        && n("num_attention_heads") == Some(24) && n("num_key_value_heads") == Some(8) && n("head_dim") == Some(128)
+        && n("d_rel") == Some(16) && n("rel_extent") == Some(1024) && n("sliding_window_size") == Some(1024)
+        && n("n_routed_experts") == Some(128) && n("num_experts_per_tok") == Some(8) && n("intermediate_size") == Some(1152)
+        && n("sconv_kernel_size") == Some(4) && n("n_layers_per_attn_res_block") == Some(6)
+        && n("local_layer_ids").is_none_or(|_| t["local_layer_ids"].as_array().is_some_and(|a| a.len() == 20))
+        && f("rms_norm_eps").is_some_and(|v| (v - 1e-6).abs() < 1e-12) && loop_ok
 }
 
 /// Shape gate: refuse a `qwen3_5` checkpoint that does not match the kernels (hidden 5120, 64 layers, 24/4 heads x 256,
@@ -212,6 +232,14 @@ fn qwen35_shape_ok(t: &serde_json::Value) -> bool {
         && n("linear_num_key_heads") == Some(16) && n("linear_num_value_heads") == Some(48)
         && n("linear_key_head_dim") == Some(128) && n("linear_value_head_dim") == Some(128)
         && n("full_attention_interval") == Some(4) && n("intermediate_size") == Some(17408) && n("vocab_size") == Some(248320)
+}
+
+/// Vision support of a checkpoint: `Some(image_token_id)` when config.json has a vision tower (`vision_config`) and an
+/// image placeholder token, and the weights ship `vision_tower.*` tensors (checked when the tower is loaded).
+pub fn vision(dir: &Path) -> Option<u32> {
+    let c: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).ok()?).ok()?;
+    if c.get("vision_config").is_none() || c["language_model_only"].as_bool() == Some(true) { return None; }
+    c["image_token_id"].as_u64().map(|x| x as u32)
 }
 
 pub fn arch(dir: &Path) -> Option<(Arch, String)> {
@@ -391,7 +419,27 @@ mod tests {
 
     #[test]
     fn only_implemented_architectures_are_runnable() {
-        assert!(Arch::Qwen.implemented() && Arch::Qwen35.implemented());
+        assert!(Arch::Qwen.implemented() && Arch::Qwen35.implemented() && Arch::Inkling2.implemented());
         assert!(!Arch::Unsupported.implemented());
+        assert_eq!(Arch::Inkling2.label(), "supported");
+    }
+
+    #[test]
+    fn inkling2_shape_gate() {
+        let text = serde_json::json!({"hidden_size": 2304, "num_hidden_layers": 24, "vocab_size": 201024,
+            "num_attention_heads": 24, "num_key_value_heads": 8, "head_dim": 128, "d_rel": 16,
+            "rel_extent": 1024, "sliding_window_size": 1024, "n_routed_experts": 128,
+            "num_experts_per_tok": 8, "intermediate_size": 1152, "sconv_kernel_size": 4,
+            "n_layers_per_attn_res_block": 6, "rms_norm_eps": 1e-6,
+            "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3, "gate_rank": 64, "is_varloop": false}});
+        let cfg = serde_json::json!({"model_type": "inkling2_loop", "text_config": text});
+        assert_eq!(classify(&cfg).0, Arch::Inkling2);
+        // a different loop geometry is refused, not run with three passes assumed
+        let mut bad = cfg.clone();
+        bad["text_config"]["loop_config"]["num_passes"] = serde_json::json!(2);
+        assert_eq!(classify(&bad).0, Arch::Unsupported);
+        let mut bad = cfg;
+        bad["text_config"]["n_routed_experts"] = serde_json::json!(384);
+        assert_eq!(classify(&bad).0, Arch::Unsupported);
     }
 }

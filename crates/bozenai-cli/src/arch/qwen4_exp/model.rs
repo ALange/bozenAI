@@ -43,13 +43,19 @@ impl Scratch {
     pub fn ensure_prefill(&mut self, dev: &Device, cap: usize) -> Result<(), String> { let t = self.max_t; self.attn.ensure_prefill(dev, t, cap) }
 }
 
+/// Image features of a vision request: `feats` [rows, H] bf16 replace the embeddings of the prompt tokens whose absolute
+/// indices are `abs` (sorted; `pos` = the same indices as u32 on the GPU).
+pub struct VisEmbed { pub feats: Buffer, pub pos: Buffer, pub abs: Vec<usize> }
+
 pub struct SeqState { pub gdn: Vec<GdnState>, pub kv: Vec<KvCache>, pub ple: PleState, pub pos: usize,
+    /// vision request: image features to scatter during prefill (None for text)
+    pub vis: Option<std::rc::Rc<VisEmbed>>,
     /// PLE rows of the next prefill chunk, gathered on the CPU while the GPU ran the previous chunk: (tokens, context in, rows)
     pub ple_next: Option<(Vec<u32>, [i64; 2], Vec<u16>)> }
 impl SeqState {
     pub fn new(dev: &Device, cap: usize) -> Result<Self, String> {
         Ok(Self { gdn: (0..36).map(|_| GdnState::new(dev)).collect::<Result<_, _>>()?, kv: (0..12).map(|_| KvCache::new(dev, cap)).collect::<Result<_, _>>()?,
-                  ple: PleState::new(dev)?, pos: 0, ple_next: None })
+                  ple: PleState::new(dev)?, pos: 0, ple_next: None, vis: None })
     }
     /// Make the stateful layers also save their state after the first row of the next call (speculative verification).
     pub fn set_save_mid(&mut self, on: bool) { self.set_save_mid_n(on, 1); }
@@ -68,7 +74,7 @@ impl SeqState {
         Ok(())
     }
 
-    pub fn reset(&mut self) { self.set_save_mid_n(false, 1); for g in &mut self.gdn { g.reset(); g.cur = 0; g.defer = false; } for c in &mut self.kv { c.len = 0; } self.ple.zero(); self.ple.cur = 0; self.ple.ctx = [super::ple::EOS; 2]; self.pos = 0; self.ple_next = None; }
+    pub fn reset(&mut self) { self.set_save_mid_n(false, 1); for g in &mut self.gdn { g.reset(); g.cur = 0; g.defer = false; } for c in &mut self.kv { c.len = 0; } self.ple.zero(); self.ple.cur = 0; self.ple.ctx = [super::ple::EOS; 2]; self.pos = 0; self.ple_next = None; self.vis = None; }
 }
 
 impl<'a> Model<'a> {
@@ -150,6 +156,16 @@ impl<'a> Model<'a> {
         if defer_out { Ok(Pend::Branch) } else { inject(k, p, t, branch, hid, injw, hid)?; Ok(Pend::None) }
     }
 
+    /// Vision requests: overwrite the embedded rows of this chunk's image-pad tokens with the image features.
+    fn scatter_vis(&self, k: &mut Kernels, p: &kernels::Pass, t: usize, sc: &Scratch, st: &SeqState) -> Result<(), String> {
+        let Some(vis) = st.vis.as_ref() else { return Ok(()) };
+        let (lo, hi) = (vis.abs.partition_point(|&a| a < st.pos), vis.abs.partition_point(|&a| a < st.pos + t));
+        if hi > lo {
+            k.vision_scatter(p, hi - lo, H, HC, st.pos, View { buf: &vis.feats, offset: lo * H * 2 }, View { buf: &vis.pos, offset: lo * 4 }, Self::v(&sc.hidden))?;
+        }
+        Ok(())
+    }
+
     /// Prepare ids + PLE rows on the CPU (writes into scratch buffers).
     pub fn prepare(&self, tokens: &[u32], sc: &Scratch, st: &mut SeqState) {
         let t = tokens.len();
@@ -183,6 +199,7 @@ impl<'a> Model<'a> {
         self.prepare(tokens, sc, st);
         let p = k.begin()?;
         k.embed_tile(&p, t, H, HC, &self.embed, Self::v(&sc.ids), Self::v(&sc.hidden))?;
+        self.scatter_vis(k, &p, t, sc, st)?;
         let mut pend = Pend::None;
         for li in 0..LAYERS { pend = self.layer(k, &p, li, t, sc, st, pend, true)?; }
         match pend { Pend::Branch => inject(k, &p, t, Self::v(&sc.branch), Self::v(&sc.hidden), Self::v(&sc.injw), Self::v(&sc.hidden))?, Pend::Moe => panic!("deferred MoE at end of a non-final chunk"), Pend::None => {} }
@@ -205,6 +222,7 @@ impl<'a> Model<'a> {
         let t_prep = t_cpu0.elapsed();
         let p = k.begin()?;
         k.embed_tile(&p, t, H, HC, &self.embed, Self::v(&sc.ids), Self::v(&sc.hidden))?;
+        self.scatter_vis(k, &p, t, sc, st)?;
         let mut pass = Some(p);
         let mut pend = Pend::None;
         for li in 0..LAYERS {

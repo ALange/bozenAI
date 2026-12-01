@@ -8,8 +8,11 @@ use objc2_metal::*;
 use std::collections::HashMap;
 use std::ptr::NonNull;
 
+pub mod inkling2;
 pub mod qwen4_exp;
+pub mod qwen4_exp_vision;
 pub mod qwen35;
+pub mod qwen35_vision;
 
 /// A tensor view: buffer + byte offset.
 #[derive(Clone, Copy)]

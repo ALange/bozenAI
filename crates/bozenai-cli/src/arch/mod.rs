@@ -1,2 +1,3 @@
+pub mod inkling2;
 pub mod qwen35;
 pub mod qwen4_exp;

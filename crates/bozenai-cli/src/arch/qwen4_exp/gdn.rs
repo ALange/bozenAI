@@ -14,7 +14,9 @@ pub const PAD: usize = 256; // activation row padding required by the tensor-op 
 
 /// Quantized linear: tensor-unit GEMM for prefill-sized batches, split-K matvec otherwise.
 pub fn linear(k: &mut Kernels, p: &Pass, w: &QWeight, t: usize, x: View, y: View) -> Result<(), String> {
-    if t >= 32 {
+    // the concurrency kernel set switches to the tensor-unit GEMM at a lower row count (batched decode rows)
+    let gemm_min = if k.is_batch() { batch_gemm_min() } else { 32 };
+    if t >= gemm_min {
         let bk = if w.k % 128 == 0 { 128 } else if w.k % 64 == 0 { 64 } else { 0 };
         if bk > 0 {
             // small N or small K: BM=256 leaves most of the 80 cores idle (N=320 -> 40 threadgroups) -> use 128-row tiles
@@ -28,6 +30,10 @@ pub fn linear(k: &mut Kernels, p: &Pass, w: &QWeight, t: usize, x: View, y: View
     }
     k.qmv(p, w, t, x, y)
 }
+
+/// Rows from which batched decode uses the GEMM (`BATCH_GEMM_MIN`; default 33 = never for <= 32-row batches: the GEMM measured
+/// 1.5x slower than multi-row matvecs at 9..32 rows).
+pub fn batch_gemm_min() -> usize { static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *V.get_or_init(|| std::env::var("BATCH_GEMM_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(33)) }
 
 pub struct GdnWeights<'a> {
     pub qkv: QWeight<'a>, pub z: QWeight<'a>, pub b: QWeight<'a>, pub a: QWeight<'a>, pub out: QWeight<'a>,

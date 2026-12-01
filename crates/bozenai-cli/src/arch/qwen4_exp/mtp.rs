@@ -10,8 +10,8 @@ use kernels::{Pass, QWeight, View};
 use metal_rt::{Buffer, Device};
 
 pub struct Mtp<'a> {
-    fc_e: QWeight<'a>, fc_h: QWeight<'a>, norm_e: View<'a>, norm_h: View<'a>,
-    attn_hc: HcWeights<'a>, mlp_hc: HcWeights<'a>, attn: AttnWeights<'a>, moe: MoeWeights<'a>, mixer: HcWeights<'a>,
+    pub fc_e: QWeight<'a>, pub fc_h: QWeight<'a>, pub norm_e: View<'a>, pub norm_h: View<'a>,
+    pub attn_hc: HcWeights<'a>, pub mlp_hc: HcWeights<'a>, pub attn: AttnWeights<'a>, pub moe: MoeWeights<'a>, pub mixer: HcWeights<'a>,
     /// reduced-vocabulary output head used only for drafting (verification always uses the full lm_head)
     pub draft: Option<DraftHead>,
     /// sampled drafting (temperature, top_p, top_k, seed) and the RNG salt of the next forward_spec_n call; None = greedy drafts

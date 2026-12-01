@@ -50,6 +50,16 @@ pkill -f "/Applications/oMLX.app/Contents/MacOS/oMLX" 2>/dev/null
 pkill -f omlx-server 2>/dev/null
 sleep 2
 pgrep -f omlx-server >/dev/null && { echo "!! an oMLX server is still running; refusing to benchmark" >&2; exit 1; }
+# OMLX_MAX_CONC=N: the private instance batches up to N concurrent requests (the shared settings.json is restored on exit)
+if [ -n "${OMLX_MAX_CONC:-}" ]; then
+  python3 - "$OMLX_MAX_CONC" <<'PY'
+import json, os, sys
+p = os.path.expanduser("~/.omlx/settings.json"); s = json.load(open(p))
+s.setdefault("scheduler", {})["max_concurrent_requests"] = int(sys.argv[1])
+json.dump(s, open(p, "w"), indent=2)
+PY
+  echo "== private instance: max_concurrent_requests=$OMLX_MAX_CONC"
+fi
 mkdir -p "$TMP/models/$MODEL"
 for f in "$SRC"/*; do ln -s "$f" "$TMP/models/$MODEL/$(basename "$f")"; done
 echo "== serving only $MODEL on 127.0.0.1:$PORT"
@@ -70,7 +80,14 @@ echo "== models on port $PORT: $LISTED"
 if [ -z "$LISTED" ] && grep -q "Discovered model: $MODEL " "$LOG" && grep -q "Discovered 1 models" "$LOG"; then
   echo "== $MODEL is hidden in oMLX's model list but is the only model discovered"; LISTED="$MODEL"
 fi
-[ "$LISTED" = "$MODEL" ] || { echo "!! expected only $MODEL on this port" >&2; exit 1; }
+# hidden models (is_hidden in ~/.omlx/model_settings.json) are not listed and newer oMLX builds do not log discovery:
+# the only model in the private model dir answers a direct request
+if [ -z "$LISTED" ]; then
+  code=$(curl -s -m 900 -o /dev/null -w "%{http_code}" "http://127.0.0.1:$PORT/v1/chat/completions" -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+    -d "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1}")
+  [ "$code" = "200" ] && { echo "== $MODEL is hidden in oMLX's model list but answers on this port (only model in the private dir)"; LISTED="$MODEL"; }
+fi
+[ "$LISTED" = "$MODEL" ] || { echo "!! expected only $MODEL on this port; discovery log:" >&2; grep -i "discover" "$LOG" | tail -5 >&2; exit 1; }
 
 echo "== loading + warming up"
 for _ in 1 2 3; do
@@ -92,5 +109,5 @@ BATCHED=$(grep -cE "batch activated for [2-9]" "$LOG")
 { echo "expected_requests~=$(( 3 + 2 + 2 * 10 + 2 * 5 ))"; echo "served_requests=$SERVED"; echo "batched_events=$BATCHED"; } | tee "$OUT/omlx_check.txt"
 echo "== model-load log lines: $LOADS (2 = one load of the only model served)"
 [ "$SERVED" -le 40 ] || echo "!! more requests served than this benchmark sends — check the log"
-[ "$BATCHED" = "0" ] || echo "!! concurrent batching happened; numbers are optimistic vs single-request"
+[ "$BATCHED" = "0" ] || [ -n "${OMLX_MAX_CONC:-}" ] || echo "!! concurrent batching happened; numbers are optimistic vs single-request"
 echo "== results in $OUT"

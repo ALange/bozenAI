@@ -162,7 +162,7 @@ impl<'a> PleWeights<'a> {
     }
 }
 
-pub struct PleScratch { pub emb: Buffer, keys_raw: Buffer, keys: Buffer, values: Buffer, queries: Buffer, gated: Buffer, normed: Buffer, pub delta: Buffer }
+pub struct PleScratch { pub emb: Buffer, pub keys_raw: Buffer, pub keys: Buffer, pub values: Buffer, pub queries: Buffer, pub gated: Buffer, pub normed: Buffer, pub delta: Buffer }
 impl PleScratch {
     pub fn new(dev: &Device, max_t: usize) -> Result<Self, String> {
         let r = max_t.div_ceil(PAD) * PAD; let a = |n: usize| dev.alloc(n * 2);

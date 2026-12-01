@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bozenai · live</title>
+<style>
+:root {
+  color-scheme: light;
+  --bg: #f6f6f4; --surface-1: #ffffff; --border: #e4e4e0;
+  --text-primary: #191919; --text-secondary: #666666; --text-tertiary: #8a8a8a;
+  --grid: #ececea;
+  --series-1: #257de0; --series-2: #f47230; --series-3: #00b894;
+  --good: #0a7d24; --warn: #b26b00; --crit: #c42b2b;
+  --mono: ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --bg: #111111; --surface-1: #191919; --border: #2c2c2c;
+    --text-primary: #efefef; --text-secondary: #9c9c9c; --text-tertiary: #767676;
+    --grid: #262626;
+    --series-1: #338ced; --series-2: #e76624; --series-3: #00a888;
+    --good: #3dbb55; --warn: #e0a030; --crit: #eb6263;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #111111; --surface-1: #191919; --border: #2c2c2c;
+  --text-primary: #efefef; --text-secondary: #9c9c9c; --text-tertiary: #767676;
+  --grid: #262626;
+  --series-1: #338ced; --series-2: #e76624; --series-3: #00a888;
+  --good: #3dbb55; --warn: #e0a030; --crit: #eb6263;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text-primary);
+  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; font-variant-numeric: tabular-nums; }
+header { display: flex; align-items: center; gap: 16px; padding: 18px 28px; border-bottom: 1px solid var(--border); background: var(--surface-1); }
+header h1 { font-size: 17px; margin: 0; font-weight: 650; letter-spacing: -0.01em; }
+header .model { color: var(--text-secondary); font-family: var(--mono); font-size: 13px; }
+header .spacer { flex: 1; }
+.pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--border); color: var(--text-secondary); }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-tertiary); }
+.pill.live .dot { background: var(--good); } .pill.busy .dot { background: var(--series-1); } .pill.down .dot { background: var(--crit); }
+button.theme { background: none; border: 1px solid var(--border); color: var(--text-secondary); border-radius: 8px; padding: 4px 10px; cursor: pointer; font: inherit; font-size: 12px; }
+main { padding: 22px 28px 40px; max-width: 1440px; margin: 0 auto; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; margin-bottom: 18px; }
+.tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
+.tile .label { font-size: 12px; color: var(--text-secondary); }
+.tile .value { font-size: 28px; font-weight: 650; letter-spacing: -0.02em; margin-top: 2px; }
+.tile .value small { font-size: 13px; font-weight: 500; color: var(--text-secondary); margin-left: 4px; }
+.tile .sub { font-size: 12px; color: var(--text-tertiary); margin-top: 2px; }
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 12px; margin-bottom: 18px; }
+.card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px 10px; position: relative; }
+.card h2 { font-size: 13px; font-weight: 600; margin: 0 0 6px; }
+.card h2 span { color: var(--text-tertiary); font-weight: 400; }
+.legend { display: flex; gap: 14px; font-size: 12px; color: var(--text-secondary); margin-bottom: 4px; }
+.legend i { display: inline-block; width: 10px; height: 3px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
+svg.chart { width: 100%; height: 180px; display: block; }
+svg.chart text { fill: var(--text-tertiary); font-size: 10px; }
+.tip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px;
+  padding: 6px 9px; font-size: 12px; box-shadow: 0 4px 14px rgba(0,0,0,.12); display: none; white-space: nowrap; z-index: 2; }
+.tip b { font-weight: 600; }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th { text-align: right; font-weight: 500; color: var(--text-secondary); padding: 6px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+td { text-align: right; padding: 6px 8px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+th:first-child, td:first-child { text-align: left; font-family: var(--mono); }
+.empty { color: var(--text-tertiary); padding: 14px 8px; font-size: 13px; }
+.bar { height: 6px; background: var(--grid); border-radius: 3px; overflow: hidden; min-width: 80px; }
+.bar > div { height: 100%; background: var(--series-1); border-radius: 3px; }
+.tag { font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--text-secondary); }
+.tag.prefill { color: var(--series-2); border-color: currentColor; } .tag.decode { color: var(--series-1); border-color: currentColor; }
+@media (min-width: 1000px) { .tiles { grid-template-columns: repeat(4, 1fr); } }
+.sections { display: grid; grid-template-columns: 1fr; gap: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>bozenai</h1>
+  <span class="model" id="model">—</span>
+  <span class="spacer"></span>
+  <span class="pill" id="status"><span class="dot"></span><span id="status-text">connecting</span></span>
+  <span class="pill" id="uptime">up —</span>
+  <button class="theme" id="theme" title="Toggle light/dark">◐ theme</button>
+</header>
+<main>
+  <section class="tiles">
+    <div class="tile"><div class="label">Generating now</div><div class="value" id="t-gen">—<small>tok/s</small></div><div class="sub" id="t-gen-sub">&nbsp;</div></div>
+    <div class="tile"><div class="label">Decode speed (p50, last 20)</div><div class="value" id="t-dec">—<small>tok/s</small></div><div class="sub" id="t-tpr">&nbsp;</div></div>
+    <div class="tile"><div class="label">Prefill speed (p50)</div><div class="value" id="t-pf">—<small>tok/s</small></div><div class="sub">uncached prompts ≥ 256 tokens</div></div>
+    <div class="tile"><div class="label">Time to first token</div><div class="value" id="t-ttft">—<small>ms p50</small></div><div class="sub" id="t-ttft95">&nbsp;</div></div>
+    <div class="tile"><div class="label">Sequences</div><div class="value" id="t-act">—</div><div class="sub" id="t-act-sub">&nbsp;</div></div>
+    <div class="tile"><div class="label">Requests served</div><div class="value" id="t-req">—</div><div class="sub" id="t-req-sub">&nbsp;</div></div>
+    <div class="tile"><div class="label">Prefix-cache hit rate</div><div class="value" id="t-cache">—</div><div class="sub" id="t-cache-sub">&nbsp;</div></div>
+    <div class="tile"><div class="label">Memory free</div><div class="value" id="t-mem">—</div><div class="sub" id="t-mem-sub">&nbsp;</div></div>
+  </section>
+  <section class="charts">
+    <div class="card"><h2>Generated tokens per second <span>· last 10 min</span></h2><svg class="chart" id="c-gen"></svg><div class="tip"></div></div>
+    <div class="card"><h2>Prefill tokens per second <span>· last 10 min</span></h2><svg class="chart" id="c-pf"></svg><div class="tip"></div></div>
+    <div class="card"><h2>Sequences <span>· last 10 min</span></h2>
+      <div class="legend"><span><i style="background:var(--series-1)"></i>active</span><span><i style="background:var(--series-3)"></i>queued</span></div>
+      <svg class="chart" id="c-seq"></svg><div class="tip"></div></div>
+  </section>
+  <section class="sections">
+    <div class="card"><h2>Active sequences</h2><div id="active"></div></div>
+    <div class="card"><h2>Recent requests</h2><div id="history"></div></div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const fmt = (v, d = 0) => v == null || !isFinite(v) ? '—' : Number(v).toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d });
+const fmtTok = v => v >= 1e9 ? fmt(v / 1e9, 2) + 'B' : v >= 1e6 ? fmt(v / 1e6, 2) + 'M' : v >= 1e4 ? fmt(v / 1e3, 1) + 'k' : fmt(v);
+const fmtDur = s => { s = Math.floor(s); const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : m ? `${m}m ${s % 60}s` : `${s}s`; };
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+function setVal(id, v, unit) { $(id).innerHTML = v + (unit ? `<small>${unit}</small>` : ''); }
+
+// theme: OS default, ?theme=light|dark, or the toggle
+{ const t = new URLSearchParams(location.search).get('theme'); if (t) document.documentElement.dataset.theme = t; }
+$('theme').onclick = () => {
+  const cur = document.documentElement.dataset.theme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  document.documentElement.dataset.theme = cur === 'dark' ? 'light' : 'dark';
+  if (last) render(last);
+};
+
+// ---- line chart (one y axis, 2px lines, crosshair + tooltip)
+function niceMax(v) { if (v <= 0) return 1; const p = Math.pow(10, Math.floor(Math.log10(v))); for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= v) return m * p; return 10 * p; }
+function chart(svg, xs, series, opts = {}) {
+  const W = svg.clientWidth || 600, H = svg.clientHeight || 180, L = 44, R = 8, T = 8, B = 20;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  const css = getComputedStyle(document.documentElement);
+  const now = xs.length ? xs[xs.length - 1] : 0, x0 = now - 600;
+  let ymax = niceMax(Math.max(opts.minMax || 1, ...series.flatMap(s => s.ys)));
+  if (opts.integer) ymax = Math.max(4, Math.ceil(ymax / 4) * 4);  // whole-number ticks
+  const X = t => L + (t - x0) / 600 * (W - L - R), Y = v => T + (1 - v / ymax) * (H - T - B);
+  let g = '';
+  for (let i = 0; i <= 4; i++) { const v = ymax * i / 4, y = Y(v);
+    g += `<line x1="${L}" x2="${W - R}" y1="${y}" y2="${y}" stroke="${css.getPropertyValue('--grid')}" stroke-width="1"/>`;
+    g += `<text x="${L - 6}" y="${y + 3}" text-anchor="end">${fmtTok(v)}</text>`; }
+  for (let m = 0; m <= 10; m += 2) { const x = X(x0 + m * 60); g += `<text x="${x}" y="${H - 5}" text-anchor="middle">${m === 10 ? 'now' : '-' + (10 - m) + 'm'}</text>`; }
+  for (const s of series) {
+    if (!xs.length) continue;
+    const pts = xs.map((t, i) => `${X(t).toFixed(1)},${Y(s.ys[i]).toFixed(1)}`);
+    const color = css.getPropertyValue(s.color);
+    if (s.area) g += `<path d="M${X(xs[0])},${Y(0)} L${pts.join(' L')} L${X(now)},${Y(0)} Z" fill="${color}" opacity="0.12"/>`;
+    g += `<polyline points="${pts.join(' ')}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" ${s.step ? 'shape-rendering="crispEdges"' : ''}/>`;
+  }
+  g += `<line class="xh" x1="0" x2="0" y1="${T}" y2="${H - B}" stroke="${css.getPropertyValue('--text-tertiary')}" stroke-width="1" visibility="hidden"/>`;
+  g += `<rect x="${L}" y="${T}" width="${W - L - R}" height="${H - T - B}" fill="transparent" class="hit"/>`;
+  svg.innerHTML = g;
+  const tip = svg.nextElementSibling, xh = svg.querySelector('.xh');
+  const hit = svg.querySelector('.hit');
+  hit.onmousemove = e => {
+    if (!xs.length) return;
+    const r = svg.getBoundingClientRect(), px = (e.clientX - r.left) * W / r.width;
+    const t = x0 + (px - L) / (W - L - R) * 600;
+    let i = 0, best = 1e18; xs.forEach((v, j) => { const d = Math.abs(v - t); if (d < best) { best = d; i = j; } });
+    const x = X(xs[i]); xh.setAttribute('x1', x); xh.setAttribute('x2', x); xh.setAttribute('visibility', 'visible');
+    const ago = Math.round(now - xs[i]);
+    tip.innerHTML = `<div style="color:var(--text-secondary)">${ago ? ago + ' s ago' : 'now'}</div>` +
+      series.map(s => `<div><i style="display:inline-block;width:8px;height:8px;border-radius:2px;background:var(${s.color});margin-right:6px"></i>${s.name}: <b>${fmt(s.ys[i])}</b></div>`).join('');
+    tip.style.display = 'block';
+    const card = svg.parentElement.getBoundingClientRect();
+    let left = e.clientX - card.left + 12; if (left + tip.offsetWidth > card.width) left -= tip.offsetWidth + 24;
+    tip.style.left = left + 'px'; tip.style.top = (e.clientY - card.top - 10) + 'px';
+  };
+  hit.onmouseleave = () => { tip.style.display = 'none'; xh.setAttribute('visibility', 'hidden'); };
+}
+
+let last = null;
+function render(m) {
+  last = m;
+  $('model').textContent = `${m.model} · ctx ${fmtTok(m.ctx)} · ${m.slots} slot${m.slots > 1 ? 's' : ''}`;
+  $('uptime').textContent = 'up ' + fmtDur(m.uptime_s);
+  const st = $('status'); st.className = 'pill ' + (m.now.active ? 'busy' : 'live');
+  $('status-text').textContent = m.now.active ? 'generating' : 'idle';
+  setVal('t-gen', fmt(m.now.gen_tps), 'tok/s');
+  $('t-gen-sub').textContent = `engine busy ${fmt(m.now.busy_60s * 100)}% of last 60 s`;
+  setVal('t-dec', m.recent.decode_tps_p50 ? fmt(m.recent.decode_tps_p50, 1) : '—', 'tok/s');
+  $('t-tpr').textContent = m.recent.tok_per_round_p50 ? `${fmt(m.recent.tok_per_round_p50, 2)} tokens per speculative round` : 'no requests yet';
+  setVal('t-pf', m.recent.prefill_tps_p50 ? fmt(m.recent.prefill_tps_p50) : '—', 'tok/s');
+  setVal('t-ttft', m.recent.n ? fmt(m.recent.ttft_p50_ms) : '—', 'ms p50');
+  $('t-ttft95').textContent = m.recent.n ? `p95 ${fmt(m.recent.ttft_p95_ms)} ms` : ' ';
+  setVal('t-act', `${m.now.active}<small>/ ${m.slots} active</small>`);
+  $('t-act-sub').textContent = `${m.now.queued} queued`;
+  setVal('t-req', fmt(m.totals.requests));
+  $('t-req-sub').textContent = `${fmtTok(m.totals.prompt_tokens)} prompt · ${fmtTok(m.totals.completion_tokens)} generated · ${m.totals.errors} errors`;
+  setVal('t-cache', m.prefix_cache && m.totals.prompt_tokens ? fmt(m.totals.cache_hit_rate * 100, 1) + '%' : '—');
+  $('t-cache-sub').textContent = m.prefix_cache ? `${m.prefix_cache.entries} entries · ${fmt(m.prefix_cache.bytes / 1e9, 1)} / ${fmt(m.prefix_cache.budget / 1e9, 0)} GB` : 'cache off';
+  setVal('t-mem', m.memory.total_bytes ? m.memory.free_pct + '%' : '—');
+  $('t-mem-sub').textContent = m.memory.total_bytes ? `of ${fmt(m.memory.total_bytes / 2 ** 30)} GB unified memory` : ' ';
+
+  const xs = m.series.map(p => p[0]);
+  chart($('c-gen'), xs, [{ name: 'generated', ys: m.series.map(p => p[1]), color: '--series-1', area: true }], { minMax: 50 });
+  chart($('c-pf'), xs, [{ name: 'prefill', ys: m.series.map(p => p[2]), color: '--series-2', area: true }], { minMax: 1000 });
+  chart($('c-seq'), xs, [{ name: 'active', ys: m.series.map(p => p[3]), color: '--series-1' }, { name: 'queued', ys: m.series.map(p => p[4]), color: '--series-3' }], { minMax: Math.max(2, m.slots), integer: true });
+
+  $('active').innerHTML = m.active.length ? `<table><tr><th>request</th><th>phase</th><th>prompt</th><th>cached</th><th>progress</th><th>generated</th><th>decode tok/s</th><th>TTFT ms</th><th>queued ms</th><th>elapsed</th></tr>` +
+    m.active.map(a => `<tr><td>${esc(a.id.slice(-10))}</td><td><span class="tag ${a.phase}">${a.phase}</span></td><td>${fmt(a.prompt)}</td><td>${fmt(a.cached)}</td>
+      <td><div class="bar"><div style="width:${Math.min(100, a.generated / Math.max(1, a.max_tokens) * 100)}%"></div></div></td><td>${fmt(a.generated)} / ${fmt(a.max_tokens)}</td>
+      <td>${fmt(a.decode_tps, 1)}</td><td>${fmt(a.ttft_ms)}</td><td>${fmt(a.queue_ms)}</td><td>${fmt(a.elapsed_s, 1)} s</td></tr>`).join('') + '</table>'
+    : '<div class="empty">No sequence running.</div>';
+  $('history').innerHTML = m.history.length ? `<table><tr><th>request</th><th>finished</th><th>prompt</th><th>cached</th><th>generated</th><th>queued ms</th><th>TTFT ms</th><th>prefill tok/s</th><th>decode tok/s</th><th>tok/round</th><th>finish</th></tr>` +
+    m.history.map(r => `<tr><td>${esc(r.id.slice(-10))}</td><td>${new Date(r.end_ms).toLocaleTimeString()}</td><td>${fmt(r.prompt)}</td><td>${fmt(r.cached)}</td><td>${fmt(r.completion)}</td>
+      <td>${fmt(r.queue_ms)}</td><td>${fmt(r.ttft_ms)}</td><td>${r.prompt - r.cached >= 32 ? fmt(r.prefill_tps) : '—'}</td><td>${fmt(r.decode_tps, 1)}</td><td>${fmt(r.tok_per_round, 2)}</td><td><span class="tag">${r.finish}</span></td></tr>`).join('') + '</table>'
+    : '<div class="empty">No completed requests yet.</div>';
+}
+
+// live updates over SSE; reconnects on its own, falls back to polling if the stream is unavailable
+function connect() {
+  const es = new EventSource('/metrics/stream');
+  es.onmessage = e => { try { render(JSON.parse(e.data)); } catch (_) {} };
+  es.onerror = () => { $('status').className = 'pill down'; $('status-text').textContent = 'reconnecting'; };
+}
+fetch('/metrics').then(r => r.json()).then(render).catch(() => {});
+// ?once = a single snapshot (static captures / screenshots); otherwise live
+if (!new URLSearchParams(location.search).has('once')) connect();
+addEventListener('resize', () => last && render(last));
+</script>
+</body>
+</html>

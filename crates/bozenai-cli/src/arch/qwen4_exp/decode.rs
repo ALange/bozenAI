@@ -7,6 +7,13 @@ use std::time::Instant;
 thread_local! { static SAMPLING: std::cell::Cell<Option<(f32, f32, u32, u32)>> = const { std::cell::Cell::new(None) }; }
 /// Sampling for the next spec_generate calls on this thread: (temperature, top_p, top_k <= 64, seed); None = greedy.
 pub(crate) fn set_sampling(s: Option<(f32, f32, u32, u32)>) { SAMPLING.with(|c| c.set(s)); }
+thread_local! { static VIS: std::cell::RefCell<Option<std::rc::Rc<model::VisEmbed>>> = const { std::cell::RefCell::new(None) }; }
+/// Image features for the next spec_generate call on this thread (consumed by it); vision requests skip the prefix cache.
+pub(crate) fn set_vision(v: Option<std::rc::Rc<model::VisEmbed>>) { VIS.with(|c| *c.borrow_mut() = v); }
+thread_local! { static PC_KEY: std::cell::RefCell<Option<Vec<u32>>> = const { std::cell::RefCell::new(None) }; }
+/// Prefix-cache key of the next spec_generate call (vision requests: image pads replaced by image-hash pseudo-ids, so two
+/// different images of the same size can never share cached KV). None = the token ids themselves.
+pub(crate) fn set_prefix_key(k: Option<Vec<u32>>) { PC_KEY.with(|c| *c.borrow_mut() = k); }
 thread_local! { static STATE_POOL: std::cell::RefCell<Option<(usize, model::SeqState, mtp::MtpState)>> = const { std::cell::RefCell::new(None) }; }
 pub(crate) fn spec_generate(m: &model::Model, mtp: &mtp::Mtp, k: &mut Kernels, dev: &metal_rt::Device, ids: &[u32], max_tokens: usize, ctx: usize, sc: &model::Scratch, force: Option<(&str, &[u32])>, mut on_token: impl FnMut(u32))
     -> Result<(usize, usize, f64, f64), String> {
@@ -25,12 +32,17 @@ pub(crate) fn spec_generate(m: &model::Model, mtp: &mtp::Mtp, k: &mut Kernels, d
     let chunk = sc.max_t.min(prefill_chunk());
     let t0 = Instant::now();
     let mut bonus = 0u32;
-    let use_pc = prefix::enabled();
+    seq.vis = VIS.with(|c| c.borrow_mut().take());
+    let pc_key: Option<Vec<u32>> = PC_KEY.with(|c| c.borrow_mut().take());
+    // vision requests use the prefix cache only with an image-aware key
+    let use_pc = prefix::enabled() && (seq.vis.is_none() || pc_key.is_some());
+    let key: &[u32] = pc_key.as_deref().unwrap_or(ids);
     let (mut start, mut snaps): (usize, Vec<std::sync::Arc<prefix::StateSnap>>) = (0, vec![]);
     if use_pc {
-        if let Some((ei, s, inh)) = prefix::lookup(ids) {
+        if let Some((ei, s, inh)) = prefix::lookup(key) {
             prefix::restore(ei, &s, &mut seq, &mut ms.kv);
             start = s.b; snaps = inh;
+            crate::engine::LAST_CACHED.store(start, std::sync::atomic::Ordering::Relaxed);
             if std::env::var("BOZEN_TIMING").is_ok() { eprintln!("[prefix cache: reused {} of {} prompt tokens]", start, ids.len()); }
         }
     }
@@ -38,6 +50,10 @@ pub(crate) fn spec_generate(m: &model::Model, mtp: &mtp::Mtp, k: &mut Kernels, d
     // (opt-in) extra boundaries at message ends; by default snapshots are taken at every segment end, which is cheaper than an extra
     // short forward pass, and a later prompt that diverges inside a segment re-prefills from the previous snapshot
     let mut forced: Vec<usize> = vec![];
+    // vision requests: a snapshot right after the last image pad (before its <|vision_end|>), so a follow-up with the same
+    // image(s) and different text resumes after the image. (Not after <|vision_end|>: a boundary b is only reusable when
+    // token b matches — the MTP cache at b-1 was built with it — and the token after <|vision_end|> is the new text.)
+    if use_pc { if let Some(&last) = seq.vis.as_ref().and_then(|v| v.abs.last()) { if last + 1 < ids.len() && last + 1 > start { forced.push(last + 1); } } }
     if use_pc && std::env::var("BOZEN_PC_MSG_BOUNDARIES").is_ok() {
         let mut lastb = start;
         for (i, &t) in ids.iter().enumerate() { if t == 248046 && i + 1 > lastb + 256 && i + 1 < ids.len() { forced.push(i + 1); lastb = i + 1; } }
@@ -98,7 +114,7 @@ pub(crate) fn spec_generate(m: &model::Model, mtp: &mtp::Mtp, k: &mut Kernels, d
     // store the finished prefill when this call returns (after generation), so the first token is not delayed by the host copy
     struct InsertGuard<'g> { ids: &'g [u32], next: u32, seq: *const model::SeqState, kv: *const attn::KvCache, snaps: Vec<std::sync::Arc<prefix::StateSnap>> }
     impl Drop for InsertGuard<'_> { fn drop(&mut self) { prefix::insert(self.ids, self.next, unsafe { &*self.seq }, unsafe { &*self.kv }, std::mem::take(&mut self.snaps)); } }
-    let _guard = if use_pc { Some(InsertGuard { ids, next: bonus, seq: &*seq as *const _, kv: &ms.kv as *const _, snaps: std::mem::take(&mut snaps) }) } else { None };
+    let _guard = if use_pc { Some(InsertGuard { ids: key, next: bonus, seq: &*seq as *const _, kv: &ms.kv as *const _, snaps: std::mem::take(&mut snaps) }) } else { None };
     let mut draft = unsafe { *(metal_rt::contents_ptr(&draft_buf) as *const u32) };
     let t_prefill = t0.elapsed().as_secs_f64();
     // ---- generalized loop: verify 1 + depth rows per round, chained MTP drafts (BOZEN_SPEC_DEPTH = 1..3)

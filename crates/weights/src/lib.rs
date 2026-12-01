@@ -1,6 +1,7 @@
 //! Own safetensors parser + mmap loader. Shards are mapped, never copied.
 //! Also: a GGUF reader with GGML dequantizers, an MLX affine encoder and a safetensors writer (GGUF conversion).
 pub mod gguf;
+pub mod fp_quant;
 pub mod gguf_dequant;
 mod gguf_grids;
 pub mod mlx_quant;

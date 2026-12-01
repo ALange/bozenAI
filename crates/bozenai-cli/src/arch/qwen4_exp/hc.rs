@@ -51,6 +51,13 @@ impl HcWeights<'_> {
     #[allow(clippy::too_many_arguments)]
     pub fn mix_pending_src(&self, k: &mut Kernels, p: &Pass, t: usize, hyper: View, src: Pending, pending_injw: View, sc: &HcScratch, mixed: View, injw: Option<View>) -> Result<(), String> {
         let fused = t <= FUSED_MAX_T && std::env::var("BOZEN_NO_HCFUSE").is_err() && self.up.k == 320 && self.down.k == 10240;
+        self.mix_pending_src_f(k, p, t, hyper, src, pending_injw, sc, mixed, injw, fused)
+    }
+
+    /// `mix_pending_src` with the fused (matvec) / GEMM choice made by the caller (batched decode uses the fused path up to 32 rows).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mix_pending_src_f(&self, k: &mut Kernels, p: &Pass, t: usize, hyper: View, src: Pending, pending_injw: View, sc: &HcScratch, mixed: View, injw: Option<View>, fused: bool) -> Result<(), String> {
+        let fused = fused && self.up.k == 320 && self.down.k == 10240;
         if !fused {
             let Pending::Branch(branch) = src else { panic!("MoE-deferred combine requires the fused path") };
             if std::env::var("BOZEN_NO_PFFUSE").is_err() {

@@ -1,27 +1,109 @@
 use super::*;
 
-const QMV_SRC: &str = include_str!("msl/qmv.metal");
-const NORM_SRC: &str = include_str!("msl/norm.metal");
-const HC_SRC: &str = include_str!("msl/hc.metal");
-const BENCH_SRC: &str = include_str!("msl/bench.metal");
-const QGEMM_SRC: &str = include_str!("msl/qgemm.metal");
-const GDN_SRC: &str = include_str!("msl/gdn.metal");
-const ATTN_SRC: &str = include_str!("msl/attn.metal");
-const MISC_SRC: &str = include_str!("msl/misc.metal");
-const MOEP_SRC: &str = include_str!("msl/moe_prefill.metal");
-const GDNPIPE_SRC: &str = include_str!("msl/gdn_pipe.metal");
-const DENSEA8F_SRC: &str = include_str!("msl/dense_a8f.metal");
-const MOEA8F_SRC: &str = include_str!("msl/moe_a8f.metal");
-const SPNAX_SRC: &str = include_str!("msl/attn_sparse_nax.metal");
-const SPMMA_SRC: &str = include_str!("msl/attn_sparse_mma.metal");
-const MOEA8_SRC: &str = include_str!("msl/moe_a8.metal");
-const HCF_SRC: &str = include_str!("msl/hc_fused.metal");
-const FLASH_SRC: &str = include_str!("msl/attn_flash.metal");
+/// One complete set of shader sources plus its pipeline namespace. The single-user set is `qwen4_exp`; `--concurrency`
+/// uses the `qwen4_exp_b` set (its own copies under `qwen4_exp_batch/msl/`, tuned for multi-sequence batches), so batch
+/// tuning can never change a single-user pipeline.
+pub struct Srcs {
+    pub ns: &'static str,
+    qmv: &'static str,
+    norm: &'static str,
+    hc: &'static str,
+    bench: &'static str,
+    qgemm: &'static str,
+    gdn: &'static str,
+    attn: &'static str,
+    misc: &'static str,
+    moep: &'static str,
+    gdnpipe: &'static str,
+    densea8f: &'static str,
+    moea8f: &'static str,
+    spnax: &'static str,
+    spmma: &'static str,
+    moea8: &'static str,
+    hcf: &'static str,
+    flash: &'static str,
+    idx: &'static str,
+    idxmma: &'static str,
+    moe: &'static str,
+    /// batch-only sources (empty in the single-user set)
+    qmmtgp: &'static str,
+}
+pub static SINGLE: Srcs = Srcs {
+    ns: "qwen4_exp",
+    qmv: include_str!("msl/qmv.metal"),
+    norm: include_str!("msl/norm.metal"),
+    hc: include_str!("msl/hc.metal"),
+    bench: include_str!("msl/bench.metal"),
+    qgemm: include_str!("msl/qgemm.metal"),
+    gdn: include_str!("msl/gdn.metal"),
+    attn: include_str!("msl/attn.metal"),
+    misc: include_str!("msl/misc.metal"),
+    moep: include_str!("msl/moe_prefill.metal"),
+    gdnpipe: include_str!("msl/gdn_pipe.metal"),
+    densea8f: include_str!("msl/dense_a8f.metal"),
+    moea8f: include_str!("msl/moe_a8f.metal"),
+    spnax: include_str!("msl/attn_sparse_nax.metal"),
+    spmma: include_str!("msl/attn_sparse_mma.metal"),
+    moea8: include_str!("msl/moe_a8.metal"),
+    hcf: include_str!("msl/hc_fused.metal"),
+    flash: include_str!("msl/attn_flash.metal"),
+    idx: include_str!("msl/indexer.metal"),
+    idxmma: include_str!("msl/indexer_mma.metal"),
+    moe: include_str!("msl/moe.metal"),
+    qmmtgp: "",
+};
+pub static BATCH: Srcs = Srcs {
+    ns: "qwen4_exp_b",
+    qmv: include_str!("../qwen4_exp_batch/msl/qmv.metal"),
+    norm: include_str!("../qwen4_exp_batch/msl/norm.metal"),
+    hc: include_str!("../qwen4_exp_batch/msl/hc.metal"),
+    bench: include_str!("../qwen4_exp_batch/msl/bench.metal"),
+    qgemm: include_str!("../qwen4_exp_batch/msl/qgemm.metal"),
+    gdn: include_str!("../qwen4_exp_batch/msl/gdn.metal"),
+    attn: include_str!("../qwen4_exp_batch/msl/attn.metal"),
+    misc: include_str!("../qwen4_exp_batch/msl/misc.metal"),
+    moep: include_str!("../qwen4_exp_batch/msl/moe_prefill.metal"),
+    gdnpipe: include_str!("../qwen4_exp_batch/msl/gdn_pipe.metal"),
+    densea8f: include_str!("../qwen4_exp_batch/msl/dense_a8f.metal"),
+    moea8f: include_str!("../qwen4_exp_batch/msl/moe_a8f.metal"),
+    spnax: include_str!("../qwen4_exp_batch/msl/attn_sparse_nax.metal"),
+    spmma: include_str!("../qwen4_exp_batch/msl/attn_sparse_mma.metal"),
+    moea8: include_str!("../qwen4_exp_batch/msl/moe_a8.metal"),
+    hcf: include_str!("../qwen4_exp_batch/msl/hc_fused.metal"),
+    flash: include_str!("../qwen4_exp_batch/msl/attn_flash.metal"),
+    idx: include_str!("../qwen4_exp_batch/msl/indexer.metal"),
+    idxmma: include_str!("../qwen4_exp_batch/msl/indexer_mma.metal"),
+    moe: include_str!("../qwen4_exp_batch/msl/moe.metal"),
+    qmmtgp: include_str!("../qwen4_exp_batch/msl/qmm_tgp.metal"),
+};
+/// Image requests (M-RoPE: per-token 3D positions + decode delta; image feature scatter): `qwen4_exp_vlm/msl`.
+pub static VISION: Srcs = Srcs {
+    ns: "qwen4_exp_v",
+    qmv: include_str!("../qwen4_exp_vlm/msl/qmv.metal"),
+    norm: include_str!("../qwen4_exp_vlm/msl/norm.metal"),
+    hc: include_str!("../qwen4_exp_vlm/msl/hc.metal"),
+    bench: include_str!("../qwen4_exp_vlm/msl/bench.metal"),
+    qgemm: include_str!("../qwen4_exp_vlm/msl/qgemm.metal"),
+    gdn: include_str!("../qwen4_exp_vlm/msl/gdn.metal"),
+    attn: include_str!("../qwen4_exp_vlm/msl/attn.metal"),
+    misc: include_str!("../qwen4_exp_vlm/msl/misc.metal"),
+    moep: include_str!("../qwen4_exp_vlm/msl/moe_prefill.metal"),
+    gdnpipe: include_str!("../qwen4_exp_vlm/msl/gdn_pipe.metal"),
+    densea8f: include_str!("../qwen4_exp_vlm/msl/dense_a8f.metal"),
+    moea8f: include_str!("../qwen4_exp_vlm/msl/moe_a8f.metal"),
+    spnax: include_str!("../qwen4_exp_vlm/msl/attn_sparse_nax.metal"),
+    spmma: include_str!("../qwen4_exp_vlm/msl/attn_sparse_mma.metal"),
+    moea8: include_str!("../qwen4_exp_vlm/msl/moe_a8.metal"),
+    hcf: include_str!("../qwen4_exp_vlm/msl/hc_fused.metal"),
+    flash: include_str!("../qwen4_exp_vlm/msl/attn_flash.metal"),
+    idx: include_str!("../qwen4_exp_vlm/msl/indexer.metal"),
+    idxmma: include_str!("../qwen4_exp_vlm/msl/indexer_mma.metal"),
+    moe: include_str!("../qwen4_exp_vlm/msl/moe.metal"),
+    qmmtgp: "",
+};
+
 fn nax_splits() -> usize { std::env::var("NAX_SPLITS").ok().and_then(|v| v.parse().ok()).unwrap_or(16) }
 fn attn_ch() -> usize { std::env::var("ATTN_CH").ok().and_then(|v| v.parse().ok()).unwrap_or(128) }
-const IDX_SRC: &str = include_str!("msl/indexer.metal");
-const IDXMMA_SRC: &str = include_str!("msl/indexer_mma.metal");
-const MOE_SRC: &str = include_str!("msl/moe.metal");
 
 
 const MOE_TOPK: usize = 10;
@@ -48,15 +130,35 @@ pub fn default_gather_cfg(_n: usize, k: usize) -> QmvCfg {
 
 pub struct Kernels {
     pub dev: Device,
+    s: &'static Srcs,
     cache: HashMap<String, Pipeline>,
     sink_buf: Option<Buffer>,
+    rope: Option<(Buffer, Buffer)>,
 }
 
 impl Kernels {
-    pub fn new(dev: Device) -> Self { Self { dev, cache: HashMap::new(), sink_buf: None } }
+    pub fn new(dev: Device) -> Self { Self { dev, s: &SINGLE, cache: HashMap::new(), sink_buf: None, rope: None } }
+    /// The concurrency kernel set (separate sources and pipelines).
+    pub fn new_batch(dev: Device) -> Self { Self { dev, s: &BATCH, cache: HashMap::new(), sink_buf: None, rope: None } }
+    pub fn is_batch(&self) -> bool { std::ptr::eq(self.s, &BATCH) }
+    /// The vision-request kernel set (separate sources and pipelines; M-RoPE).
+    pub fn new_vision(dev: Device) -> Self { Self { dev, s: &VISION, cache: HashMap::new(), sink_buf: None, rope: None } }
+    pub fn is_vision(&self) -> bool { std::ptr::eq(self.s, &VISION) }
+    /// hidden[pos[i]][s][:] = feat[i][:] for each hyper-connection stream (image features replace the pad embeddings).
+    pub fn vision_scatter(&mut self, p: &Pass, rows: usize, h: usize, hcs: usize, base: usize, feat: View, pos: View, hidden: View) -> Result<(), String> {
+        assert!(self.is_vision());
+        let pso = self.pso("vision_scatter", self.s.misc, "vision_scatter")?;
+        p.enc.setComputePipelineState(&pso);
+        set_view(p, feat, 0); set_view(p, pos, 1); set_view(p, hidden, 2); set_u32(p, h as u32, 3); set_u32(p, hcs as u32, 4); set_u32(p, base as u32, 5);
+        p.pre(); p.enc.dispatchThreads_threadsPerThreadgroup(size(h, rows), size(256, 1));
+        Ok(())
+    }
+    /// M-RoPE inputs of the current sequence (vision set only): per-slot (t, h, w) positions [len][3] i32 and meta [len, delta].
+    pub fn set_rope(&mut self, tab: Option<(Buffer, Buffer)>) { self.rope = tab; }
+    fn bind_rope(&self, p: &Pass) { if let Some((t, m)) = &self.rope { set_view(p, View::new(t), 20); set_view(p, View::new(m), 21); } }
 
     fn pso(&mut self, key: &str, src: &str, func: &str) -> Result<Pipeline, String> {
-        pipeline(&self.dev, &mut self.cache, format!("qwen4_exp/{key}"), src, func)
+        pipeline(&self.dev, &mut self.cache, format!("{}/{key}", self.s.ns), src, func)
     }
 
     pub fn begin(&self) -> Result<Pass, String> { super::begin(&self.dev) }
@@ -66,12 +168,63 @@ impl Kernels {
         self.qmv_cfg(p, default_qmv_cfg(wt.n, wt.k), wt, m, x, y)
     }
 
+    fn qmv_mt_chunk(&mut self, p: &Pass, cfg: QmvCfg, wt: &QWeight, m: usize, x: View, y: View, first: bool) -> Result<(), String> {
+        let (bits, gs, n, k) = (wt.bits, wt.group_size, wt.n, wt.k);
+        let mt = m.max(1);
+        let src = format!("#define BITS {bits}\n#define GS {gs}\n#define RT {}\n#define NSG {}\n#define MT {mt}\n{}", cfg.rt, cfg.nsg, self.s.qmv);
+        let pso = self.pso(&format!("qmv{}_{bits}_{gs}_{}_{}_{mt}", if mt > 1 { "mt" } else { "" }, cfg.rt, cfg.nsg), &src, if mt > 1 { "qmv_mt" } else { "qmv" })?;
+        p.enc.setComputePipelineState(&pso);
+        set_wview(p, wt, 1); set_view(p, x, 0); set_view(p, wt.scales, 2); set_view(p, wt.biases, 3); set_view(p, y, 4);
+        set_u32(p, n as u32, 5); set_u32(p, k as u32, 6); set_u32(p, (wt.w.offset as u32 & 3) * 8, 7);
+        if first { p.pre(); }
+        p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(n.div_ceil(cfg.rt), if mt > 1 { 1 } else { m }), size(cfg.nsg * 32, 1));
+        Ok(())
+    }
+
     pub fn qmv_cfg(&mut self, p: &Pass, cfg: QmvCfg, wt: &QWeight, m: usize, x: View, y: View) -> Result<(), String> {
         let (bits, gs, n, k) = (wt.bits, wt.group_size, wt.n, wt.k);
         assert!(bits == 4 || bits == 6 || bits == 8, "bits {bits}");
         assert!(k % 16 == 0 && k % gs as usize == 0);
+        if self.is_batch() && m > 8 && m <= 64 && (gs == 64 || gs == 128) && n % 32 == 0 && n >= 4096 && k % 64 == 0 && std::env::var("BATCH_NO_TGP").is_err() {
+            // batched decode: tensor-unit tile GEMM (32|64 x 32 x 64); weights dequantized once per tile for all rows
+            let (bm, bn, bk, wm, wn) = (if m <= 32 { 32 } else { 64 }, 32, 64, if m <= 32 { 1 } else { 2 }, 1);
+            let v4 = bits == 4 && wt.w.offset % 16 == 0 && (bn * bk / (wm * wn * 32)) >= 32;
+            let pf = bits == 4 && wt.w.offset % 16 == 0 && (bn * bk == wm * wn * 32 * 32 || bn * bk == wm * wn * 32 * 16);
+            let v4d = format!("{}{}", if v4 { "#define QT_V4 1\n" } else { "" }, if pf { "#define QT_PF 1\n" } else { "" });
+            let src = format!("{v4d}#define BITS {bits}\n#define GS {gs}\n#define BM {bm}\n#define BN {bn}\n#define BK {bk}\n#define SG {}\n#define QT_BM {bm}\n#define QT_BN {bn}\n#define QT_BK {bk}\n#define QT_WM {wm}\n#define QT_WN {wn}\n{}", wm * wn, self.s.qmmtgp);
+            let pso = self.pso(&format!("qmm_tgp_{bits}_{gs}_{bm}_{bn}_{bk}_{wm}_{wn}_{v4}_{pf}"), &src, "qmm_tgp")?;
+            p.enc.setComputePipelineState(&pso);
+            set_view(p, x, 0); set_wview(p, wt, 1); set_view(p, wt.scales, 2); set_view(p, wt.biases, 3); set_view(p, y, 4);
+            set_u32(p, m as u32, 5); set_u32(p, n as u32, 6); set_u32(p, k as u32, 7); set_u32(p, (wt.w.offset as u32 & 3) * 8, 8);
+            p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(n / bn, m.div_ceil(bm)), size(wm * wn * 32, 1));
+            return Ok(());
+        }
+        if self.is_batch() && m > 8 && m <= 32 && std::env::var("BATCH_QMV_CHUNKS").is_err() && std::env::var("BATCH_QMV_WIDE").is_ok() {
+            // batched decode: one wide multi-row matvec (weights dequantized once for all rows)
+            let nsg = if k >= 2048 { std::env::var("BATCH_QW_NSG").ok().and_then(|v| v.parse().ok()).unwrap_or(4) } else { 2 };
+            let src = format!("#define QMV_WIDE 1\n#define BITS {bits}\n#define GS {gs}\n#define RT 1\n#define NSG {nsg}\n#define MT {m}\n{}", self.s.qmv);
+            let pso = self.pso(&format!("qmv_wide_{bits}_{gs}_{nsg}_{m}"), &src, "qmv_wide")?;
+            p.enc.setComputePipelineState(&pso);
+            set_wview(p, wt, 1); set_view(p, x, 0); set_view(p, wt.scales, 2); set_view(p, wt.biases, 3); set_view(p, y, 4);
+            set_u32(p, n as u32, 5); set_u32(p, k as u32, 6); set_u32(p, (wt.w.offset as u32 & 3) * 8, 7);
+            p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(n, 1), size(nsg * 32, 1));
+            return Ok(());
+        }
+        if self.is_batch() && m > 8 && m <= 64 {
+            // batched decode: balanced chunks of <= 8 rows, each a multi-row matvec, all in one level (disjoint outputs)
+            let nc = m.div_ceil(8); let base = m / nc; let extra = m % nc;
+            let mut r0 = 0;
+            for c in 0..nc {
+                let rows = base + (c < extra) as usize;
+                let xv = View { buf: x.buf, offset: x.offset + r0 * k * 2 };
+                let yv = View { buf: y.buf, offset: y.offset + r0 * n * 2 };
+                self.qmv_mt_chunk(p, cfg, wt, rows, xv, yv, c == 0)?;
+                r0 += rows;
+            }
+            return Ok(());
+        }
         let mt = if m >= 2 && m <= 8 && std::env::var("BOZEN_NO_QMVMT").is_err() { m } else { 1 };
-        let src = format!("#define BITS {bits}\n#define GS {gs}\n#define RT {}\n#define NSG {}\n#define MT {mt}\n{QMV_SRC}", cfg.rt, cfg.nsg);
+        let src = format!("#define BITS {bits}\n#define GS {gs}\n#define RT {}\n#define NSG {}\n#define MT {mt}\n{}", cfg.rt, cfg.nsg, self.s.qmv);
         let pso = self.pso(&format!("qmv{}_{bits}_{gs}_{}_{}_{mt}", if mt > 1 { "mt" } else { "" }, cfg.rt, cfg.nsg), &src, if mt > 1 { "qmv_mt" } else { "qmv" })?;
         p.enc.setComputePipelineState(&pso);
         set_wview(p, wt, 1); set_view(p, x, 0); set_view(p, wt.scales, 2); set_view(p, wt.biases, 3); set_view(p, y, 4);
@@ -84,7 +237,7 @@ impl Kernels {
     /// Qwen4 RMSNorm over groups of `group` elements of each length-`d` row: y = x*rsqrt(mean(x^2)+eps)*(1+w)
     pub fn rmsnorm(&mut self, p: &Pass, m: usize, d: usize, group: usize, eps: f32, x: View, w: View, y: View) -> Result<(), String> {
         assert!(d % group == 0);
-        let pso = self.pso("rmsnorm_q4", NORM_SRC, "rmsnorm_q4")?;
+        let pso = self.pso("rmsnorm_q4", self.s.norm, "rmsnorm_q4")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, x, 0); set_view(p, w, 1); set_view(p, y, 2);
         set_u32(p, d as u32, 3); set_u32(p, group as u32, 4); set_f32(p, eps, 5);
@@ -95,7 +248,7 @@ impl Kernels {
     /// hyper += branch * injw (in place) fused with the HC RMSNorm. t rows, H = 2560, 4 streams.
     #[allow(clippy::too_many_arguments)]
     pub fn rmsnorm_inject(&mut self, p: &Pass, t: usize, eps: f32, hyper: View, branch: View, injw: View, w: View, normed: View) -> Result<(), String> {
-        let pso = self.pso("rmsnorm_inject", NORM_SRC, "rmsnorm_inject")?;
+        let pso = self.pso("rmsnorm_inject", self.s.norm, "rmsnorm_inject")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, hyper, 0); set_view(p, branch, 1); set_view(p, injw, 2); set_view(p, w, 3); set_view(p, normed, 4); set_f32(p, eps, 5);
         p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(4, t), size(640, 1));
@@ -105,7 +258,7 @@ impl Kernels {
     /// rmsnorm_inject with the MoE combine folded in (branch computed from expert outputs, scores, shared output and its gate).
     #[allow(clippy::too_many_arguments)]
     pub fn rmsnorm_inject_moe(&mut self, p: &Pass, t: usize, eps: f32, hyper: View, down: View, scores: View, shared: View, sgate: View, injw: View, w: View, normed: View) -> Result<(), String> {
-        let pso = self.pso("rmsnorm_inject_moe", NORM_SRC, "rmsnorm_inject_moe")?;
+        let pso = self.pso("rmsnorm_inject_moe", self.s.norm, "rmsnorm_inject_moe")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, hyper, 0); set_view(p, down, 1); set_view(p, scores, 2); set_view(p, shared, 3); set_view(p, sgate, 4); set_view(p, injw, 5); set_view(p, w, 6); set_view(p, normed, 7); set_f32(p, eps, 8);
         p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(4, t), size(640, 1));
@@ -113,7 +266,7 @@ impl Kernels {
     }
 
     pub fn hc_activate(&mut self, p: &Pass, n: usize, hc: u32, x: View, y: View) -> Result<(), String> {
-        let pso = self.pso("hc_activate", HC_SRC, "hc_activate")?;
+        let pso = self.pso("hc_activate", self.s.hc, "hc_activate")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, x, 0); set_view(p, y, 1); set_u32(p, n as u32, 2); set_f32(p, 1.0 / hc as f32, 3);
         p.pre(); p.enc.dispatchThreads_threadsPerThreadgroup(size(n, 1), size(256, 1));
@@ -121,7 +274,7 @@ impl Kernels {
     }
 
     pub fn hc_inj_gate(&mut self, p: &Pass, n: usize, hc: u32, x: View, y: View) -> Result<(), String> {
-        let pso = self.pso("hc_inj_gate", HC_SRC, "hc_inj_gate")?;
+        let pso = self.pso("hc_inj_gate", self.s.hc, "hc_inj_gate")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, x, 0); set_view(p, y, 1); set_u32(p, n as u32, 2); set_f32(p, 1.0 / hc as f32, 3);
         p.pre(); p.enc.dispatchThreads_threadsPerThreadgroup(size(n, 1), size(256, 1));
@@ -130,7 +283,7 @@ impl Kernels {
 
     /// mixed[m,j] = mean over streams of sigmoid(p) * normed
     pub fn hc_mix(&mut self, p: &Pass, m: usize, h: usize, hc: u32, proj: View, normed: View, out: View) -> Result<(), String> {
-        let pso = self.pso("hc_mix", HC_SRC, "hc_mix")?;
+        let pso = self.pso("hc_mix", self.s.hc, "hc_mix")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, proj, 0); set_view(p, normed, 1); set_view(p, out, 2); set_u32(p, h as u32, 3); set_u32(p, hc, 4);
         p.pre(); p.enc.dispatchThreads_threadsPerThreadgroup(size(h, m), size(256, 1));
@@ -139,7 +292,7 @@ impl Kernels {
 
     /// out[m,s,j] = hyper[m,s,j] + branch[m,j] * injw[m,s]
     pub fn hc_inject(&mut self, p: &Pass, m: usize, h: usize, hc: u32, branch: View, hyper: View, injw: View, out: View) -> Result<(), String> {
-        let pso = self.pso("hc_inject", HC_SRC, "hc_inject")?;
+        let pso = self.pso("hc_inject", self.s.hc, "hc_inject")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, branch, 0); set_view(p, hyper, 1); set_view(p, injw, 2); set_view(p, out, 3); set_u32(p, h as u32, 4); set_u32(p, hc, 5);
         p.pre(); p.enc.dispatchThreads_threadsPerThreadgroup(size(h, m), size(256, 1));
@@ -156,7 +309,7 @@ impl Kernels {
         if bits == 4 && k == 640 && std::env::var("BOZEN_NO_K640").is_err() {
             let e = |n: &str, d: usize| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
             let (rt, msg) = (e("K640_RT", 4), e("K640_MSG", 2));
-            let src = format!("#define BITS 4\n#define GS {gs}\n#define RT {rt}\n#define NSG 1\n#define MSG {msg}\n{QMV_SRC}");
+            let src = format!("#define BITS 4\n#define GS {gs}\n#define RT {rt}\n#define NSG 1\n#define MSG {msg}\n{}", self.s.qmv);
             let pso = self.pso(&format!("qmvg_k640_{gs}_{rt}_{msg}"), &src, "qmv_gather_k640")?;
             p.enc.setComputePipelineState(&pso);
             set_wview(p, wt, 1); set_view(p, x, 0); set_view(p, wt.scales, 2); set_view(p, wt.biases, 3); set_view(p, y, 4);
@@ -167,7 +320,7 @@ impl Kernels {
         assert!(bits == 4 || bits == 6 || bits == 8, "bits {bits}");
         let ws = (bits == 4 && std::env::var("BOZEN_NO_WSTRIDE").is_err()) as u32;
         let msg: usize = if cfg.nsg == 1 { std::env::var("QG_MSG").ok().and_then(|v| v.parse().ok()).unwrap_or(1) } else { 1 };
-        let src = format!("#define BITS {bits}\n#define GS {gs}\n#define RT {}\n#define NSG {}\n#define WSTRIDE {ws}\n#define MSG {msg}\n{QMV_SRC}", cfg.rt, cfg.nsg);
+        let src = format!("#define BITS {bits}\n#define GS {gs}\n#define RT {}\n#define NSG {}\n#define WSTRIDE {ws}\n#define MSG {msg}\n{}", cfg.rt, cfg.nsg, self.s.qmv);
         let pso = self.pso(&format!("qmvg_{bits}_{gs}_{}_{}_{ws}_{msg}", cfg.rt, cfg.nsg), &src, "qmv_gather")?;
         p.enc.setComputePipelineState(&pso);
         set_wview(p, wt, 1); set_view(p, x, 0); set_view(p, wt.scales, 2); set_view(p, wt.biases, 3); set_view(p, y, 4);
@@ -184,7 +337,7 @@ impl Kernels {
         let gather = inds.is_some() as u32;
         let grt: usize = std::env::var("QGU_RT").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
         let ws = (gate.bits == 4 && up.bits == 4 && std::env::var("BOZEN_NO_WSTRIDE").is_err()) as u32;
-        let src = format!("#define BITS {}\n#define GS {}\n#define BITS2 {}\n#define GS2 {}\n#define NSG {nsg}\n#define GATHER {gather}\n#define RT 1\n#define GRT {grt}\n#define WSTRIDE {ws}\n{QMV_SRC}", gate.bits, gate.group_size, up.bits, up.group_size);
+        let src = format!("#define BITS {}\n#define GS {}\n#define BITS2 {}\n#define GS2 {}\n#define NSG {nsg}\n#define GATHER {gather}\n#define RT 1\n#define GRT {grt}\n#define WSTRIDE {ws}\n{}", gate.bits, gate.group_size, up.bits, up.group_size, self.s.qmv);
         let pso = self.pso(&format!("qmv_gate_up_{}_{}_{}_{}_{nsg}_{gather}_{grt}_{ws}", gate.bits, gate.group_size, up.bits, up.group_size), &src, "qmv_gate_up")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, x, 0);
@@ -201,7 +354,7 @@ impl Kernels {
     /// Dense bf16 matvec y[m,n] = x[m,:] . w[n,:]
     pub fn gemv_bf16(&mut self, p: &Pass, m: usize, n: usize, k: usize, x: View, w: View, y: View) -> Result<(), String> {
         assert!(k % 128 == 0);
-        let pso = self.pso("gemv_bf16", MOE_SRC, "gemv_bf16")?;
+        let pso = self.pso("gemv_bf16", self.s.moe, "gemv_bf16")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, x, 0); set_view(p, w, 1); set_view(p, y, 2); set_u32(p, n as u32, 3); set_u32(p, k as u32, 4);
         p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(n.div_ceil(4), m), size(128, 1));
@@ -211,7 +364,7 @@ impl Kernels {
     /// softmax + top-k + renormalize. inds: i32 [m, topk]; scores: bf16 [m, topk].
     pub fn router_topk(&mut self, p: &Pass, m: usize, experts: usize, topk: usize, logits: View, inds: View, scores: View) -> Result<(), String> {
         assert!(experts <= 512 && topk <= 32);
-        let pso = self.pso("router_topk", MOE_SRC, "router_topk")?;
+        let pso = self.pso("router_topk", self.s.moe, "router_topk")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, logits, 0); set_view(p, inds, 1); set_view(p, scores, 2); set_u32(p, experts as u32, 3); set_u32(p, topk as u32, 4);
         p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(m, 1), size(512, 1));
@@ -219,7 +372,7 @@ impl Kernels {
     }
 
     pub fn swiglu(&mut self, p: &Pass, n: usize, gate: View, up: View, out: View) -> Result<(), String> {
-        let pso = self.pso("swiglu", MOE_SRC, "swiglu")?;
+        let pso = self.pso("swiglu", self.s.moe, "swiglu")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, gate, 0); set_view(p, up, 1); set_view(p, out, 2); set_u32(p, n as u32, 3);
         p.pre(); p.enc.dispatchThreads_threadsPerThreadgroup(size(n, 1), size(256, 1));
@@ -227,7 +380,7 @@ impl Kernels {
     }
 
     pub fn moe_combine(&mut self, p: &Pass, m: usize, n: usize, topk: usize, down: View, scores: View, shared: View, sgate: View, out: View) -> Result<(), String> {
-        let pso = self.pso("moe_combine", MOE_SRC, "moe_combine")?;
+        let pso = self.pso("moe_combine", self.s.moe, "moe_combine")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, down, 0); set_view(p, scores, 1); set_view(p, shared, 2); set_view(p, sgate, 3); set_view(p, out, 4);
         set_u32(p, n as u32, 5); set_u32(p, topk as u32, 6);
@@ -237,7 +390,7 @@ impl Kernels {
 
     /// Streaming read of `bytes` to measure achievable memory bandwidth with a given unroll / threadgroup size.
     pub fn bench_read(&mut self, p: &Pass, bytes: usize, unroll: usize, tg: usize, buf: View, out: View) -> Result<(), String> {
-        let src = format!("#define UNROLL {unroll}\n{BENCH_SRC}");
+        let src = format!("#define UNROLL {unroll}\n{}", self.s.bench);
         let pso = self.pso(&format!("bench_read_{unroll}"), &src, "bench_read")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, buf, 0); set_view(p, out, 1); set_u32(p, (bytes / 16) as u32, 2);
@@ -247,7 +400,7 @@ impl Kernels {
 
     /// Dense bf16 GEMM through Metal 4 tensor ops: C[m,n] = A[m,:] . B[n,:] (bench / reference).
     pub fn gemm_mpp(&mut self, p: &Pass, bm: usize, bn: usize, sg: usize, m: usize, n: usize, k: usize, a: View, b: View, c: View) -> Result<(), String> {
-        let src = format!("#define GEMM_MPP\n#define BM {bm}\n#define BN {bn}\n#define SG {sg}\n{BENCH_SRC}");
+        let src = format!("#define GEMM_MPP\n#define BM {bm}\n#define BN {bn}\n#define SG {sg}\n{}", self.s.bench);
         let pso = self.pso(&format!("gemm_mpp_{bm}_{bn}_{sg}"), &src, "gemm_mpp")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, a, 0); set_view(p, b, 1); set_view(p, c, 2); set_u32(p, m as u32, 3); set_u32(p, n as u32, 4); set_u32(p, k as u32, 5);
@@ -262,7 +415,7 @@ impl Kernels {
         assert!(bits == 4 || bits == 6 || bits == 8);
         assert!(n % cfg.bn == 0 && k % cfg.bk == 0 && cfg.bk % 32 == 0 && gs as usize % 32 == 0);
         let extra = std::env::var("QGEMM_DEFS").unwrap_or_default();
-        let src = format!("{extra}\n#define BITS {bits}\n#define GS {gs}\n#define BM {}\n#define BN {}\n#define BK {}\n#define SG {}\n{QGEMM_SRC}", cfg.bm, cfg.bn, cfg.bk, cfg.sg);
+        let src = format!("{extra}\n#define BITS {bits}\n#define GS {gs}\n#define BM {}\n#define BN {}\n#define BK {}\n#define SG {}\n{}", cfg.bm, cfg.bn, cfg.bk, cfg.sg, self.s.qgemm);
         let pso = self.pso(&format!("qgemm_{bits}_{gs}_{}_{}_{}_{}_{extra}", cfg.bm, cfg.bn, cfg.bk, cfg.sg), &src, "qgemm")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, x, 0); set_wview(p, wt, 1); set_view(p, wt.scales, 2); set_view(p, wt.biases, 3); set_view(p, y, 4);
@@ -275,7 +428,7 @@ impl Kernels {
     pub fn qgemm_splitk(&mut self, p: &Pass, cfg: QGemmCfg, splits: usize, wt: &QWeight, m: usize, x: View, part: View) -> Result<(), String> {
         let (bits, gs, n, k) = (wt.bits, wt.group_size, wt.n, wt.k);
         assert!(n % cfg.bn == 0 && (k / splits) % cfg.bk == 0 && k % splits == 0 && cfg.bk % 32 == 0);
-        let src = format!("#define SPLITK {splits}\n#define BITS {bits}\n#define GS {gs}\n#define BM {}\n#define BN {}\n#define BK {}\n#define SG {}\n{QGEMM_SRC}", cfg.bm, cfg.bn, cfg.bk, cfg.sg);
+        let src = format!("#define SPLITK {splits}\n#define BITS {bits}\n#define GS {gs}\n#define BM {}\n#define BN {}\n#define BK {}\n#define SG {}\n{}", cfg.bm, cfg.bn, cfg.bk, cfg.sg, self.s.qgemm);
         let pso = self.pso(&format!("qgemm_sk{splits}_{bits}_{gs}_{}_{}_{}_{}", cfg.bm, cfg.bn, cfg.bk, cfg.sg), &src, "qgemm")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, x, 0); set_wview(p, wt, 1); set_view(p, wt.scales, 2); set_view(p, wt.biases, 3); set_view(p, part, 4);
@@ -285,7 +438,7 @@ impl Kernels {
     }
 
     pub fn hc_activate_sk(&mut self, p: &Pass, n: usize, hc: u32, splits: usize, part: View, y: View) -> Result<(), String> {
-        let pso = self.pso("hc_activate_sk", HC_SRC, "hc_activate_sk")?;
+        let pso = self.pso("hc_activate_sk", self.s.hc, "hc_activate_sk")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, part, 0); set_view(p, y, 1); set_u32(p, n as u32, 2); set_f32(p, 1.0 / hc as f32, 3); set_u32(p, splits as u32, 4);
         p.pre(); p.enc.dispatchThreads_threadsPerThreadgroup(size(n, 1), size(256, 1));
@@ -297,7 +450,7 @@ impl Kernels {
     pub fn qgemm_mix(&mut self, p: &Pass, cfg: QGemmCfg, wt: &QWeight, m: usize, x: View, normed: View, out: View) -> Result<(), String> {
         let (bits, gs) = (wt.bits, wt.group_size);
         assert!(wt.n == 10240 && cfg.bn == 64 && wt.k % cfg.bk == 0 && cfg.bk % 32 == 0 && gs as usize % 32 == 0);
-        let src = format!("#define MIX\n#define BITS {bits}\n#define GS {gs}\n#define BM {}\n#define BN {}\n#define BK {}\n#define SG {}\n{QGEMM_SRC}", cfg.bm, cfg.bn, cfg.bk, cfg.sg);
+        let src = format!("#define MIX\n#define BITS {bits}\n#define GS {gs}\n#define BM {}\n#define BN {}\n#define BK {}\n#define SG {}\n{}", cfg.bm, cfg.bn, cfg.bk, cfg.sg, self.s.qgemm);
         let pso = self.pso(&format!("qgemm_mix_{bits}_{gs}_{}_{}_{}", cfg.bm, cfg.bk, cfg.sg), &src, "qgemm")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, x, 0); set_wview(p, wt, 1); set_view(p, wt.scales, 2); set_view(p, wt.biases, 3); set_view(p, out, 4);
@@ -310,7 +463,7 @@ impl Kernels {
     /// 8-bit quantized embedding row gather, tiled `hc` times: out[t, s*h + i].
     pub fn embed_tile(&mut self, p: &Pass, t: usize, h: usize, hc: usize, wt: &QWeight, ids: View, out: View) -> Result<(), String> {
         assert!(wt.bits == 8);
-        let src = format!("#define GS {}\n{MISC_SRC}", wt.group_size);
+        let src = format!("#define GS {}\n{}", wt.group_size, self.s.misc);
         let pso = self.pso(&format!("embed_tile_{}", wt.group_size), &src, "embed_tile")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, ids, 0); set_wview(p, wt, 1); set_view(p, wt.scales, 2); set_view(p, wt.biases, 3); set_view(p, out, 4);
@@ -320,7 +473,7 @@ impl Kernels {
     }
 
     pub fn argmax_map(&mut self, p: &Pass, n: usize, x: View, map: View, out: View) -> Result<(), String> {
-        let src = format!("#define GS 64\n#define DIL 3\n{MISC_SRC}");
+        let src = format!("#define GS 64\n#define DIL 3\n{}", self.s.misc);
         let pso = self.pso("argmax_map", &src, "argmax_map")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, x, 0); set_view(p, out, 1); set_u32(p, n as u32, 2); set_view(p, map, 3);
@@ -329,7 +482,7 @@ impl Kernels {
     }
 
     pub fn argmax_bf16(&mut self, p: &Pass, n: usize, x: View, out: View) -> Result<(), String> {
-        let src = format!("#define GS 64\n#define DIL 3\n{MISC_SRC}");
+        let src = format!("#define GS 64\n#define DIL 3\n{}", self.s.misc);
         let pso = self.pso("argmax_bf16", &src, "argmax_bf16")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, x, 0); set_view(p, out, 1); set_u32(p, n as u32, 2);
@@ -338,7 +491,7 @@ impl Kernels {
     }
 
     pub fn ple_gated(&mut self, p: &Pass, t: usize, h: usize, hc: usize, keys: View, queries: View, values: View, gated: View) -> Result<(), String> {
-        let src = format!("#define GS 64\n#define DIL 3\n{MISC_SRC}");
+        let src = format!("#define GS 64\n#define DIL 3\n{}", self.s.misc);
         let pso = self.pso("ple_gated", &src, "ple_gated")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, keys, 0); set_view(p, queries, 1); set_view(p, values, 2); set_view(p, gated, 3); set_u32(p, h as u32, 4); set_u32(p, hc as u32, 5);
@@ -348,7 +501,7 @@ impl Kernels {
 
     #[allow(clippy::too_many_arguments)]
     pub fn ple_conv(&mut self, p: &Pass, t: usize, c: usize, x: View, state_in: View, w: View, res: View, out: View, state_out: View, mid: Option<View>, nmid: usize) -> Result<(), String> {
-        let src = format!("#define GS 64\n#define DIL 3\n{MISC_SRC}");
+        let src = format!("#define GS 64\n#define DIL 3\n{}", self.s.misc);
         let pso = self.pso("ple_conv", &src, "ple_conv")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, x, 0); set_view(p, state_in, 1); set_view(p, w, 2); set_view(p, res, 3); set_view(p, out, 4); set_view(p, state_out, 5);
@@ -481,7 +634,7 @@ impl Kernels {
     #[allow(clippy::too_many_arguments)]
     pub fn ple_decode_ex(&mut self, p: &Pass, tok_buf: View, tab: View, tens: View, ctx: View, ctx_out: View, emb: View, emb_off: u32, tok_index: u32, shards: &[Buffer]) -> Result<(), String> {
         assert!(shards.len() <= 10);
-        let src = format!("#define GS 64\n#define DIL 3\n{MISC_SRC}");
+        let src = format!("#define GS 64\n#define DIL 3\n{}", self.s.misc);
         let pso = self.pso("ple_decode", &src, "ple_decode")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, tok_buf, 0); set_view(p, tab, 1); set_view(p, tens, 2); set_view(p, ctx, 3); set_view(p, emb, 4); set_u32(p, tok_index, 5);
@@ -492,7 +645,7 @@ impl Kernels {
     }
 
     pub fn mtp_fuse(&mut self, p: &Pass, t: usize, pe: View, ph: View, out: View) -> Result<(), String> {
-        let src = format!("#define GS 64\n#define DIL 3\n{MISC_SRC}");
+        let src = format!("#define GS 64\n#define DIL 3\n{}", self.s.misc);
         let pso = self.pso("mtp_fuse", &src, "mtp_fuse")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, pe, 0); set_view(p, ph, 1); set_view(p, out, 2);
@@ -502,7 +655,7 @@ impl Kernels {
 
     /// dst[0..n) = src[0..n) (32-bit words)
     pub fn copy_u32(&mut self, p: &Pass, n: usize, src: View, dst: View) -> Result<(), String> {
-        let src_ = format!("#define GS 64\n#define DIL 3\n{MISC_SRC}");
+        let src_ = format!("#define GS 64\n#define DIL 3\n{}", self.s.misc);
         let pso = self.pso("copy_u32", &src_, "copy_u32")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, src, 0); set_view(p, dst, 1); set_u32(p, n as u32, 2);
@@ -512,7 +665,7 @@ impl Kernels {
 
     // ---- GPU-resident speculative control ----
     fn misc_pso(&mut self, name: &str) -> Result<Pipeline, String> {
-        let src = format!("#define GS 64\n#define DIL 3\n{MISC_SRC}");
+        let src = format!("#define GS 64\n#define DIL 3\n{}", self.s.misc);
         self.pso(name, &src, name)
     }
     pub fn spec_prep(&mut self, p: &Pass, state: View, ids: View) -> Result<(), String> {
@@ -541,7 +694,7 @@ impl Kernels {
 
     /// a[i] += b[i] (bf16)
     pub fn add_bf16(&mut self, p: &Pass, n: usize, a: View, b: View) -> Result<(), String> {
-        let src = format!("#define GS 64\n#define DIL 3\n{MISC_SRC}");
+        let src = format!("#define GS 64\n#define DIL 3\n{}", self.s.misc);
         let pso = self.pso("add_bf16", &src, "add_bf16")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, a, 0); set_view(p, b, 1); set_u32(p, n as u32, 2);
@@ -558,19 +711,19 @@ impl Kernels {
     /// With `ctrl`, the write position / RoPE position is read from ctrl[0] on the GPU (speculative loop).
     #[allow(clippy::too_many_arguments)]
     pub fn attn_prep_ex(&mut self, p: &Pass, t: usize, cap: usize, pos0: usize, qproj: View, kproj: View, vproj: View, qw: View, kw: View, qout: View, kc: View, vc: View, ctrl: Option<View>) -> Result<(), String> {
-        let src = format!("#define CTRL {}\n{ATTN_SRC}", ctrl.is_some() as u32);
+        let src = format!("#define CTRL {}\n{}", ctrl.is_some() as u32, self.s.attn);
         let pso = self.pso(&format!("attn_prep_{}", ctrl.is_some()), &src, "attn_prep")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, qproj, 0); set_view(p, kproj, 1); set_view(p, vproj, 2); set_view(p, qw, 3); set_view(p, kw, 4);
         set_view(p, qout, 5); set_view(p, kc, 6); set_view(p, vc, 7);
         set_u32(p, cap as u32, 8); set_u32(p, pos0 as u32, 9); set_f32(p, 1.0e7f32.ln(), 10); set_f32(p, 1e-6, 11); set_u32(p, t as u32, 12);
         set_view(p, ctrl.unwrap_or(qproj), 13);
-        p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(24 + 4, t), size(32, 1));
+        self.bind_rope(p); p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(24 + 4, t), size(32, 1));
         Ok(())
     }
 
     pub fn attn_simple(&mut self, p: &Pass, t: usize, cap: usize, pos0: usize, q: View, kc: View, vc: View, out: View) -> Result<(), String> {
-        let pso = self.pso("attn_simple", ATTN_SRC, "attn_simple")?;
+        let pso = self.pso("attn_simple", self.s.attn, "attn_simple")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, q, 0); set_view(p, kc, 1); set_view(p, vc, 2); set_view(p, out, 3);
         set_u32(p, cap as u32, 4); set_u32(p, pos0 as u32, 5); set_f32(p, 256f32.powf(-0.5), 6); set_u32(p, t as u32, 7);
@@ -598,7 +751,7 @@ impl Kernels {
         let nchunks = len.div_ceil(ch);
         let v2 = sel.is_none() && std::env::var("BOZEN_ATTN_V2").is_ok(); // v2 (simdgroup-per-key) is slower; opt-in only
         let name = if v2 { "attn_decode_partial2" } else { "attn_decode_partial" };
-        let src = format!("#define SEL {}\n#define CH {ch}\n{ATTN_SRC}", sel.is_some() as u32);
+        let src = format!("#define SEL {}\n#define CH {ch}\n{}", sel.is_some() as u32, self.s.attn);
         let pso = self.pso(&format!("{name}_{}_{ch}", sel.is_some()), &src, name)?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, q, 0); set_view(p, kc, 1); set_view(p, vc, 2); set_view(p, part, 3);
@@ -611,7 +764,7 @@ impl Kernels {
 
     pub fn attn_decode_combine_ex(&mut self, p: &Pass, len: usize, part: View, out: View) -> Result<(), String> {
         let nchunks = len.div_ceil(attn_ch());
-        let pso = self.pso("attn_decode_combine", ATTN_SRC, "attn_decode_combine")?;
+        let pso = self.pso("attn_decode_combine", self.s.attn, "attn_decode_combine")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, part, 0); set_view(p, out, 1); set_u32(p, nchunks as u32, 2);
         p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(24, 1), size(256, 1));
@@ -627,31 +780,31 @@ impl Kernels {
 
     #[allow(clippy::too_many_arguments)]
     pub fn idx_prep_ex(&mut self, p: &Pass, t: usize, pos0: usize, qk: View, qw: View, qout: View, raw: View, ctrl: Option<View>) -> Result<(), String> {
-        let src = format!("#define CTRL {}\n{IDX_SRC}", ctrl.is_some() as u32);
+        let src = format!("#define CTRL {}\n{}", ctrl.is_some() as u32, self.s.idx);
         let pso = self.pso(&format!("idx_prep_{}", ctrl.is_some()), &src, "idx_prep")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, qk, 0); set_view(p, qw, 1); set_view(p, qout, 2); set_view(p, raw, 3); set_u32(p, pos0 as u32, 4); set_f32(p, 1.0e7f32.ln(), 5); set_f32(p, 1e-6, 6);
         set_view(p, ctrl.unwrap_or(qk), 7);
-        p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(5, t), size(32, 1));
+        self.bind_rope(p); p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(5, t), size(32, 1));
         Ok(())
     }
 
     /// Speculative pair: pool the block (if any) closed by each of `rows` appended positions ctrl[0] + r.
     pub fn idx_pool_ctrl(&mut self, p: &Pass, rows: usize, raw: View, kw: View, pooled: View, ctrl: View) -> Result<(), String> {
-        let pso = self.pso("idx_pool_ctrl", IDX_SRC, "idx_pool_ctrl")?;
+        let pso = self.pso("idx_pool_ctrl", self.s.idx, "idx_pool_ctrl")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, raw, 0); set_view(p, kw, 1); set_view(p, pooled, 2); set_view(p, ctrl, 3); set_f32(p, 1.0e7f32.ln(), 4); set_f32(p, 1e-6, 5);
-        p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(rows, 1), size(32, 1));
+        self.bind_rope(p); p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(rows, 1), size(32, 1));
         Ok(())
     }
 
     /// Pool blocks b0 .. b0+n from the raw key cache into the pooled cache.
     pub fn idx_pool(&mut self, p: &Pass, b0: usize, n: usize, raw: View, kw: View, pooled: View) -> Result<(), String> {
         if n == 0 { return Ok(()); }
-        let pso = self.pso("idx_pool", IDX_SRC, "idx_pool")?;
+        let pso = self.pso("idx_pool", self.s.idx, "idx_pool")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, raw, 0); set_view(p, kw, 1); set_view(p, pooled, 2); set_u32(p, b0 as u32, 3); set_f32(p, 1.0e7f32.ln(), 4); set_f32(p, 1e-6, 5);
-        p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(n, 1), size(32, 1));
+        self.bind_rope(p); p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(n, 1), size(32, 1));
         Ok(())
     }
 
@@ -662,7 +815,7 @@ impl Kernels {
     /// With `ctrl`: block count = (ctrl[0] + row + 1) / 4 (grid sized for `nb_max` blocks).
     #[allow(clippy::too_many_arguments)]
     pub fn idx_scores_ex(&mut self, p: &Pass, nb_max: usize, q: View, pooled: View, scores: View, ctrl: Option<View>, row: u32) -> Result<(), String> {
-        let src = format!("#define CTRL {}\n{IDX_SRC}", ctrl.is_some() as u32);
+        let src = format!("#define CTRL {}\n{}", ctrl.is_some() as u32, self.s.idx);
         let pso = self.pso(&format!("idx_scores_{}", ctrl.is_some()), &src, "idx_scores")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, q, 0); set_view(p, pooled, 1); set_view(p, scores, 2); set_u32(p, nb_max as u32, 3); set_view(p, ctrl.unwrap_or(q), 4); set_u32(p, row, 5);
@@ -679,7 +832,7 @@ impl Kernels {
     /// With `ctrl`: nb and pos derive from ctrl[0] + row; selects every visible token when nb <= 512 (dense regime).
     #[allow(clippy::too_many_arguments)]
     pub fn idx_topk_ex(&mut self, p: &Pass, nb: usize, pos: usize, scores: View, toks: View, ntoks: View, ctrl: Option<View>, row: u32) -> Result<(), String> {
-        let src = format!("#define CTRL {}\n{IDX_SRC}", ctrl.is_some() as u32);
+        let src = format!("#define CTRL {}\n{}", ctrl.is_some() as u32, self.s.idx);
         let pso = self.pso(&format!("idx_topk_{}", ctrl.is_some()), &src, "idx_topk")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, scores, 0); set_view(p, toks, 1); set_view(p, ntoks, 2); set_u32(p, nb as u32, 3); set_u32(p, pos as u32, 4); set_view(p, ctrl.unwrap_or(scores), 5); set_u32(p, row, 6);
@@ -691,7 +844,7 @@ impl Kernels {
     #[allow(clippy::too_many_arguments)]
     pub fn attn_flash(&mut self, p: &Pass, t: usize, cap: usize, pos0: usize, q: View, kc: View, vc: View, out: View) -> Result<(), String> {
         let sg = 4;
-        let src = format!("#define SG {sg}\n{FLASH_SRC}");
+        let src = format!("#define SG {sg}\n{}", self.s.flash);
         let pso = self.pso(&format!("attn_flash_{sg}"), &src, "attn_flash")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, q, 0); set_view(p, kc, 1); set_view(p, vc, 2); set_view(p, out, 3);
@@ -705,13 +858,13 @@ impl Kernels {
     #[allow(clippy::too_many_arguments)]
     pub fn idx_scores_pf(&mut self, p: &Pass, t: usize, pos0: usize, nb_max: usize, ss: usize, q: View, pooled: View, scores: View) -> Result<(), String> {
         if std::env::var("IDX_PF").map(|v| v != "mma").unwrap_or(false) == false {
-            let pso = self.pso("idx_scores_pf_mma", IDXMMA_SRC, "idx_scores_pf_mma")?;
+            let pso = self.pso("idx_scores_pf_mma", self.s.idxmma, "idx_scores_pf_mma")?;
             p.enc.setComputePipelineState(&pso);
             set_view(p, q, 0); set_view(p, pooled, 1); set_view(p, scores, 2); set_u32(p, pos0 as u32, 3); set_u32(p, ss as u32, 4); set_u32(p, t as u32, 5); set_u32(p, nb_max as u32, 6);
             p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(nb_max.div_ceil(64).max(1), t.div_ceil(32)), size(32, 1));
             return Ok(());
         }
-        let pso = self.pso("idx_scores_pf", IDX_SRC, "idx_scores_pf")?;
+        let pso = self.pso("idx_scores_pf", self.s.idx, "idx_scores_pf")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, q, 0); set_view(p, pooled, 1); set_view(p, scores, 2); set_u32(p, pos0 as u32, 3); set_u32(p, ss as u32, 4);
         p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(nb_max.div_ceil(256).max(1), t), size(256, 1));
@@ -720,7 +873,7 @@ impl Kernels {
 
     #[allow(clippy::too_many_arguments)]
     pub fn idx_topk_pf(&mut self, p: &Pass, t: usize, pos0: usize, ss: usize, ts: usize, scores: View, toks: View, ntoks: View) -> Result<(), String> {
-        let pso = self.pso("idx_topk_pf", IDX_SRC, "idx_topk_pf")?;
+        let pso = self.pso("idx_topk_pf", self.s.idx, "idx_topk_pf")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, scores, 0); set_view(p, toks, 1); set_view(p, ntoks, 2); set_u32(p, pos0 as u32, 3); set_u32(p, ss as u32, 4); set_u32(p, ts as u32, 5);
         p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(t, 1), size(1024, 1));
@@ -731,7 +884,7 @@ impl Kernels {
     #[allow(clippy::too_many_arguments)]
     pub fn attn_sparse_ctrl(&mut self, p: &Pass, t: usize, cap: usize, ts: usize, q: View, kc: View, vc: View, toks: View, ntoks: View, out: View, ctrl: View, part: View, dense: bool) -> Result<(), String> {
         let sp = nax_splits(); let de = dense as u32;
-        let pso = self.pso(&format!("attn_sparse_nax_ctrl_{sp}_{de}"), &format!("#define CTRL 1\n#define SPLITS {sp}\n#define DENSE {de}\n{SPNAX_SRC}"), "attn_sparse_pf")?;
+        let pso = self.pso(&format!("attn_sparse_nax_ctrl_{sp}_{de}"), &format!("#define CTRL 1\n#define SPLITS {sp}\n#define DENSE {de}\n{}", self.s.spnax), "attn_sparse_pf")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, q, 0); set_view(p, kc, 1); set_view(p, vc, 2); set_view(p, toks, 3); set_view(p, ntoks, 4); set_view(p, out, 5);
         set_u32(p, cap as u32, 6); set_u32(p, t as u32, 7); set_u32(p, ts as u32, 8); set_f32(p, 256f32.powf(-0.5), 9); set_u32(p, 0, 10); set_u32(p, 0, 11); set_view(p, ctrl, 12); set_view(p, part, 13);
@@ -740,8 +893,31 @@ impl Kernels {
         Ok(())
     }
 
+    /// `attn_sparse_ctrl` without its combine step (batched decode: all sequences' partials in one level, then all combines).
+    /// Returns the split count; when it is > 1 the caller must run `attn_sparse_combine_rows` after a barrier.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_sparse_ctrl_partial(&mut self, p: &Pass, t: usize, cap: usize, ts: usize, q: View, kc: View, vc: View, toks: View, ntoks: View, out: View, ctrl: View, part: View, dense: bool) -> Result<usize, String> {
+        let sp = nax_splits(); let de = dense as u32;
+        let pso = self.pso(&format!("attn_sparse_nax_ctrl_{sp}_{de}"), &format!("#define CTRL 1\n#define SPLITS {sp}\n#define DENSE {de}\n{}", self.s.spnax), "attn_sparse_pf")?;
+        p.enc.setComputePipelineState(&pso);
+        set_view(p, q, 0); set_view(p, kc, 1); set_view(p, vc, 2); set_view(p, toks, 3); set_view(p, ntoks, 4); set_view(p, out, 5);
+        set_u32(p, cap as u32, 6); set_u32(p, t as u32, 7); set_u32(p, ts as u32, 8); set_f32(p, 256f32.powf(-0.5), 9); set_u32(p, 0, 10); set_u32(p, 0, 11); set_view(p, ctrl, 12); set_view(p, part, 13);
+        p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(MTLSize { width: t, height: 2, depth: sp }, size(64, 1));
+        Ok(sp)
+    }
+    pub fn attn_sparse_splits(&self) -> usize { nax_splits() }
+    /// Combine of `attn_sparse_ctrl_partial` (no barrier of its own).
+    pub fn attn_sparse_combine_rows(&mut self, p: &Pass, t: usize, part: View, out: View) -> Result<(), String> {
+        let sp = nax_splits();
+        let pso = self.pso(&format!("attn_sparse_combine_{sp}"), &format!("#define SPLITS {sp}\n{}", self.s.spnax), "attn_sparse_combine")?;
+        p.enc.setComputePipelineState(&pso);
+        set_view(p, part, 0); set_view(p, out, 1);
+        p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(t * 24, 1), size(256, 1));
+        Ok(())
+    }
+
     fn attn_sparse_combine(&mut self, p: &Pass, t: usize, sp: usize, part: View, out: View) -> Result<(), String> {
-        let pso = self.pso(&format!("attn_sparse_combine_{sp}"), &format!("#define SPLITS {sp}\n{SPNAX_SRC}"), "attn_sparse_combine")?;
+        let pso = self.pso(&format!("attn_sparse_combine_{sp}"), &format!("#define SPLITS {sp}\n{}", self.s.spnax), "attn_sparse_combine")?;
         p.hw_barrier();
         p.enc.setComputePipelineState(&pso);
         set_view(p, part, 0); set_view(p, out, 1);
@@ -753,7 +929,7 @@ impl Kernels {
     #[allow(clippy::too_many_arguments)]
     pub fn attn_sparse_pf_rows(&mut self, p: &Pass, n: usize, tq: usize, pos0: usize, cap: usize, ts: usize, q: View, kc: View, vc: View, toks: View, ntoks: View, out: View, part: View, dense: bool) -> Result<(), String> {
         let sp = nax_splits(); let de = dense as u32;
-        let pso = self.pso(&format!("attn_sparse_nax_rows_{sp}_{de}"), &format!("#define SPLITS {sp}\n#define DENSE {de}\n{SPNAX_SRC}"), "attn_sparse_pf")?;
+        let pso = self.pso(&format!("attn_sparse_nax_rows_{sp}_{de}"), &format!("#define SPLITS {sp}\n#define DENSE {de}\n{}", self.s.spnax), "attn_sparse_pf")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, q, 0); set_view(p, kc, 1); set_view(p, vc, 2); set_view(p, toks, 3); set_view(p, ntoks, 4); set_view(p, out, 5);
         set_u32(p, cap as u32, 6); set_u32(p, tq as u32, 7); set_u32(p, ts as u32, 8); set_f32(p, 256f32.powf(-0.5), 9); set_u32(p, pos0 as u32, 10); set_u32(p, (pos0 + n) as u32, 11); set_view(p, q, 12); set_view(p, part, 13);
@@ -766,7 +942,7 @@ impl Kernels {
     pub fn attn_sparse_pf(&mut self, p: &Pass, t: usize, pos0: usize, cap: usize, ts: usize, q: View, kc: View, vc: View, toks: View, ntoks: View, out: View) -> Result<(), String> {
         let mode = std::env::var("ATTN_SP").unwrap_or_else(|_| "nax".into());
         if mode == "nax" {
-            let pso = self.pso("attn_sparse_nax", SPNAX_SRC, "attn_sparse_pf")?;
+            let pso = self.pso("attn_sparse_nax", self.s.spnax, "attn_sparse_pf")?;
             p.enc.setComputePipelineState(&pso);
             set_view(p, q, 0); set_view(p, kc, 1); set_view(p, vc, 2); set_view(p, toks, 3); set_view(p, ntoks, 4); set_view(p, out, 5);
             set_u32(p, cap as u32, 6); set_u32(p, t as u32, 7); set_u32(p, ts as u32, 8); set_f32(p, 256f32.powf(-0.5), 9); set_u32(p, pos0 as u32, 10); set_u32(p, (pos0 + t) as u32, 11); set_view(p, q, 12); set_view(p, out, 13);
@@ -775,8 +951,8 @@ impl Kernels {
         }
         let scalar = mode != "mma";   // scalar kernel: reference path; the staged-tile variants (mma) are slower
         let (chk, sg) = (std::env::var("ATTN_SP_CHK").ok().and_then(|v| v.parse().ok()).unwrap_or(32usize), std::env::var("ATTN_SP_SG").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize));
-        let (src, name, nthr) = if scalar { (format!("#define SEL 1\n{ATTN_SRC}"), "attn_sparse_pf_scalar".to_string(), 128) }
-                                else { (format!("#define CHK {chk}\n#define SG {sg}\n{SPMMA_SRC}"), format!("attn_sparse_pf_mma_{chk}_{sg}"), sg * 32) };
+        let (src, name, nthr) = if scalar { (format!("#define SEL 1\n{}", self.s.attn), "attn_sparse_pf_scalar".to_string(), 128) }
+                                else { (format!("#define CHK {chk}\n#define SG {sg}\n{}", self.s.spmma), format!("attn_sparse_pf_mma_{chk}_{sg}"), sg * 32) };
         let pso = self.pso(&name, &src, "attn_sparse_pf")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, q, 0); set_view(p, kc, 1); set_view(p, vc, 2); set_view(p, toks, 3); set_view(p, ntoks, 4); set_view(p, out, 5);
@@ -793,7 +969,7 @@ impl Kernels {
         let qtg = if mp * 512 + chk * 512 <= 30000 { "#define QTG 1\n" } else { "" };
         let spd = std::env::var("SP_DEFS").unwrap_or_default();
         let qtg = format!("{qtg}{spd}\n");
-        let defs = format!("{qtg}#define GROUPED 1\n#define R {r}\n#define MP {mp}\n#define CHK {chk}\n#define SG {sg}\n{SPMMA_SRC}");
+        let defs = format!("{qtg}#define GROUPED 1\n#define R {r}\n#define MP {mp}\n#define CHK {chk}\n#define SG {sg}\n{}", self.s.spmma);
         let ngrp = t.div_ceil(r);
         let pso = self.pso(&format!("sp_qtile_{r}_{}", qtg.len()), &defs, "sp_qtile")?;
         p.enc.setComputePipelineState(&pso);
@@ -817,7 +993,7 @@ impl Kernels {
     }
 
     pub fn attn_gate(&mut self, p: &Pass, t: usize, attn: View, qproj: View, out: View) -> Result<(), String> {
-        let pso = self.pso("attn_gate", ATTN_SRC, "attn_gate")?;
+        let pso = self.pso("attn_gate", self.s.attn, "attn_gate")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, attn, 0); set_view(p, qproj, 1); set_view(p, out, 2);
         p.pre(); p.enc.dispatchThreads_threadsPerThreadgroup(size(24 * 256, t), size(256, 1));
@@ -826,7 +1002,7 @@ impl Kernels {
 
     /// Build a prefetch plan from (buffer, offset, len) segments in consumption order; `chunk` bytes are issued per level barrier.
     pub fn prefetch_plan(&mut self, segs: Vec<(Buffer, usize, usize)>, chunk: usize) -> Result<PrefetchPlan, String> {
-        let pso = self.pso("prefetch_read", &format!("#define GS 64\n#define DIL 3\n{MISC_SRC}"), "prefetch_read")?;
+        let pso = self.pso("prefetch_read", &format!("#define GS 64\n#define DIL 3\n{}", self.s.misc), "prefetch_read")?;
         Ok(PrefetchPlan { pso, sink: self.sink()?, segs: segs.into_iter().collect(), chunk })
     }
     fn sink(&mut self) -> Result<Buffer, String> {
@@ -840,7 +1016,7 @@ impl Kernels {
     pub fn hc_norm_matvec(&mut self, p: &Pass, epi: u32, t: usize, x: View, nw: View, wt: &QWeight, out: View, rms: View) -> Result<(), String> {
         assert_eq!(wt.k, 10240);
         let nsg = 8;
-        let src = format!("#define BITS {}\n#define GS {}\n#define EPI {epi}\n#define NSG {nsg}\n{HCF_SRC}", wt.bits, wt.group_size);
+        let src = format!("#define BITS {}\n#define GS {}\n#define EPI {epi}\n#define NSG {nsg}\n{}", wt.bits, wt.group_size, self.s.hcf);
         let pso = self.pso(&format!("hc_norm_matvec_{}_{}_{epi}", wt.bits, wt.group_size), &src, "hc_norm_matvec")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, x, 0); set_view(p, nw, 1); set_wview(p, wt, 2); set_view(p, wt.scales, 3); set_view(p, wt.biases, 4); set_view(p, out, 5); set_view(p, rms, 6);
@@ -853,7 +1029,7 @@ impl Kernels {
     #[allow(clippy::too_many_arguments)]
     pub fn hc_up_mix(&mut self, p: &Pass, t: usize, act: View, x: View, nw: View, rms: View, up: &QWeight, mixed: View) -> Result<(), String> {
         assert!(up.k == 320 && up.n == 10240);
-        let src = format!("#define BITS {}\n#define GS {}\n#define EPI 0\n#define NSG 8\n{HCF_SRC}", up.bits, up.group_size);
+        let src = format!("#define BITS {}\n#define GS {}\n#define EPI 0\n#define NSG 8\n{}", up.bits, up.group_size, self.s.hcf);
         let pso = self.pso(&format!("hc_up_mix_{}_{}", up.bits, up.group_size), &src, "hc_up_mix")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, act, 0); set_view(p, x, 1); set_view(p, nw, 2); set_view(p, rms, 3); set_wview(p, up, 4); set_view(p, up.scales, 5); set_view(p, up.biases, 6);
@@ -865,7 +1041,7 @@ impl Kernels {
     // ---- prefill MoE (tensor units) ----
     /// Sort (token,slot) pairs by expert and build the tile list. `bm` = rows per tile.
     pub fn moe_sort(&mut self, p: &Pass, pairs: usize, bm: usize, inds: View, sorted_pair: View, tiles: View, ntiles: View) -> Result<(), String> {
-        let src = format!("#define BM {bm}\n#define BN 64\n#define BK 64\n#define SG 4\n#define MODE 0\n#define BITS 6\n#define GS 64\n#define BITS2 6\n#define GS2 64\n#define TOPK {}\n{MOEP_SRC}", MOE_TOPK);
+        let src = format!("#define BM {bm}\n#define BN 64\n#define BK 64\n#define SG 4\n#define MODE 0\n#define BITS 6\n#define GS 64\n#define BITS2 6\n#define GS2 64\n#define TOPK {}\n{}", MOE_TOPK, self.s.moep);
         let pso = self.pso(&format!("moe_sort_{bm}_{}", MOE_TOPK), &src, "moe_sort")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, inds, 0); set_view(p, sorted_pair, 1); set_view(p, tiles, 2); set_view(p, ntiles, 3); set_u32(p, pairs as u32, 4);
@@ -882,8 +1058,8 @@ impl Kernels {
         assert!(n % bn == 0 && k % bk == 0);
         let w2r = w2.unwrap_or(w);
         let extra = std::env::var("MOE_DEFS").unwrap_or_default();
-        let src = format!("{extra}\n#define BM {bm}\n#define BN {bn}\n#define BK {bk}\n#define SG {sg}\n#define MODE {mode}\n#define BITS {}\n#define GS {}\n#define BITS2 {}\n#define GS2 {}\n#define TOPK {}\n{MOEP_SRC}",
-                          w.bits, w.group_size, w2r.bits, w2r.group_size, MOE_TOPK);
+        let src = format!("{extra}\n#define BM {bm}\n#define BN {bn}\n#define BK {bk}\n#define SG {sg}\n#define MODE {mode}\n#define BITS {}\n#define GS {}\n#define BITS2 {}\n#define GS2 {}\n#define TOPK {}\n{}",
+                          w.bits, w.group_size, w2r.bits, w2r.group_size, MOE_TOPK, self.s.moep);
         let pso = self.pso(&format!("moe_gemm_{mode}_{bm}_{bn}_{bk}_{sg}_{}_{}_{}_{}_{extra}_{}", w.bits, w.group_size, w2r.bits, w2r.group_size, MOE_TOPK), &src, "moe_gemm")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, x, 0); set_wview(p, w, 1); set_view(p, w.scales, 2); set_view(p, w.biases, 3);
@@ -897,7 +1073,7 @@ impl Kernels {
     /// Per-(row, 64-group) int8 activation quantization: q[m,k] int8, sa[m,g] = amax/127, ra[m,g] = code sums.
     pub fn act_quant(&mut self, p: &Pass, m: usize, k: usize, x: View, q: View, sa: View, ra: View) -> Result<(), String> {
         assert!(k % 64 == 0 && k / 8 <= 1024);
-        let pso = self.pso("act_quant", &format!("#define MODE 0\n#define BM 64\n#define BN 64\n#define BK 64\n#define SG 4\n#define TOPK 10\n{MOEA8_SRC}"), "act_quant")?;
+        let pso = self.pso("act_quant", &format!("#define MODE 0\n#define BM 64\n#define BN 64\n#define BK 64\n#define SG 4\n#define TOPK 10\n{}", self.s.moea8), "act_quant")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, x, 0); set_view(p, q, 1); set_view(p, sa, 2); set_view(p, ra, 3); set_u32(p, k as u32, 4);
         p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(m, 1), size(k / 8, 1));
@@ -913,7 +1089,7 @@ impl Kernels {
         assert!(w.bits == 6 && w.group_size == 64 && w2r.bits == 6 && w2r.group_size == 64);
         let (n, k) = (w.n, w.k);
         assert!(n % bn == 0 && k % 64 == 0);
-        let src = format!("#define MODE {mode}\n#define BM {bm}\n#define BN {bn}\n#define BK 64\n#define SG {sg}\n#define TOPK 10\n{MOEA8_SRC}");
+        let src = format!("#define MODE {mode}\n#define BM {bm}\n#define BN {bn}\n#define BK 64\n#define SG {sg}\n#define TOPK 10\n{}", self.s.moea8);
         let pso = self.pso(&format!("moe_gemm_a8_{mode}_{bm}_{bn}_{sg}"), &src, "moe_gemm_a8")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, qa, 0); set_view(p, sa, 1); set_view(p, ra, 2);
@@ -937,7 +1113,7 @@ impl Kernels {
         let extra = std::env::var("A8F_DEFS").unwrap_or_default();
         let rb: usize = std::env::var("A8F_RB").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
         let wb = w.bits;
-        let src = format!("{extra}\n#define MODE {mode}\n#define RB {rb}\n#define WB {wb}\n#define TOPK {}\n{MOEA8F_SRC}", MOE_TOPK);
+        let src = format!("{extra}\n#define MODE {mode}\n#define RB {rb}\n#define WB {wb}\n#define TOPK {}\n{}", MOE_TOPK, self.s.moea8f);
         let pso = self.pso(&format!("moe_gemm_a8f_{mode}_{rb}_{wb}_{extra}_{}", MOE_TOPK), &src, "moe_gemm_a8f")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, qa, 0); set_view(p, sr, 1); set_view(p, sr, 2);
@@ -954,7 +1130,7 @@ impl Kernels {
     pub fn a8_meta_build(&mut self, w: &QWeight, experts: usize) -> Result<Buffer, String> {
         let (n, g) = (w.n, w.k / 64);
         let out = self.dev.alloc(experts * n * g * 2 * 2)?;
-        let pso = self.pso("a8_meta_t", &format!("#define TOPK 10\n#define MODE 0\n#define RB 1\n{MOEA8F_SRC}"), "a8_meta_t")?;
+        let pso = self.pso("a8_meta_t", &format!("#define TOPK 10\n#define MODE 0\n#define RB 1\n{}", self.s.moea8f), "a8_meta_t")?;
         let p = self.begin()?;
         p.enc.setComputePipelineState(&pso);
         set_view(&p, w.scales, 0); set_view(&p, w.biases, 1); set_view(&p, View::new(&out), 2); set_u32(&p, n as u32, 3); set_u32(&p, g as u32, 4);
@@ -969,7 +1145,7 @@ impl Kernels {
     pub fn dense_a8f(&mut self, p: &Pass, rb: usize, w: &QWeight, tm: View, m: usize, qa: View, sr: View, y: View) -> Result<(), String> {
         let (n, k) = (w.n, w.k);
         assert!((w.bits == 4 || w.bits == 6 || w.bits == 8) && (w.group_size == 64 || w.group_size == 128) && n % 64 == 0 && k % 64 == 0);
-        let src = format!("#define BITS {}\n#define GS {}\n#define RB {rb}\n{DENSEA8F_SRC}", w.bits, w.group_size);
+        let src = format!("#define BITS {}\n#define GS {}\n#define RB {rb}\n{}", w.bits, w.group_size, self.s.densea8f);
         let pso = self.pso(&format!("dense_a8f_{}_{}_{rb}", w.bits, w.group_size), &src, "dense_a8f")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, qa, 0); set_view(p, sr, 1); set_wview(p, w, 2); set_view(p, tm, 3); set_view(p, y, 4);
@@ -982,7 +1158,7 @@ impl Kernels {
     pub fn dense_a8_meta_build(&mut self, w: &QWeight) -> Result<Buffer, String> {
         let (n, g) = (w.n, w.k / w.group_size as usize);
         let out = self.dev.alloc(n * g * 2 * 2)?;
-        let pso = self.pso("dense_meta_t", &format!("#define BITS {}\n#define GS {}\n#define RB 1\n{DENSEA8F_SRC}", w.bits, w.group_size), "dense_meta_t")?;
+        let pso = self.pso("dense_meta_t", &format!("#define BITS {}\n#define GS {}\n#define RB 1\n{}", w.bits, w.group_size, self.s.densea8f), "dense_meta_t")?;
         let p = self.begin()?;
         p.enc.setComputePipelineState(&pso);
         set_view(&p, w.scales, 0); set_view(&p, w.biases, 1); set_view(&p, View::new(&out), 2); set_u32(&p, n as u32, 3); set_u32(&p, g as u32, 4);
@@ -993,7 +1169,7 @@ impl Kernels {
 
     // ---- gated delta net ----
     pub fn gdn_gates(&mut self, p: &Pass, t: usize, hv: usize, a: View, b: View, a_log: View, dt_bias: View, g: View, beta: View) -> Result<(), String> {
-        let pso = self.pso("gdn_gates", GDN_SRC, "gdn_gates")?;
+        let pso = self.pso("gdn_gates", self.s.gdn, "gdn_gates")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, a, 0); set_view(p, b, 1); set_view(p, a_log, 2); set_view(p, dt_bias, 3); set_view(p, g, 4); set_view(p, beta, 5);
         set_u32(p, (t * hv) as u32, 6); set_u32(p, hv as u32, 7);
@@ -1003,7 +1179,7 @@ impl Kernels {
 
     /// Causal depthwise conv (k=4) + SiLU with 3-row state. `tc` = rows per thread chunk.
     pub fn gdn_conv(&mut self, p: &Pass, t: usize, c: usize, tc: usize, x: View, state_in: View, w: View, out: View, state_out: View, mid: Option<View>, nmid: usize) -> Result<(), String> {
-        let pso = self.pso("gdn_conv", GDN_SRC, "gdn_conv")?;
+        let pso = self.pso("gdn_conv", self.s.gdn, "gdn_conv")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, x, 0); set_view(p, state_in, 1); set_view(p, w, 2); set_view(p, out, 3); set_view(p, state_out, 4);
         set_u32(p, t as u32, 5); set_u32(p, c as u32, 6); set_u32(p, tc as u32, 7);
@@ -1014,7 +1190,7 @@ impl Kernels {
 
     #[allow(clippy::too_many_arguments)]
     pub fn gdn_conv_norm(&mut self, p: &Pass, t: usize, c: usize, hk: usize, qscale: f32, x: View, state_in: View, w: View, out: View, state_out: View, mid: Option<View>, nmid: usize, qkn: View) -> Result<(), String> {
-        let pso = self.pso("gdn_conv_norm", GDN_SRC, "gdn_conv_norm")?;
+        let pso = self.pso("gdn_conv_norm", self.s.gdn, "gdn_conv_norm")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, x, 0); set_view(p, state_in, 1); set_view(p, w, 2); set_view(p, out, 3); set_view(p, state_out, 4);
         set_u32(p, t as u32, 5); set_u32(p, c as u32, 6);
@@ -1025,7 +1201,7 @@ impl Kernels {
     }
 
     pub fn gdn_qk_norm(&mut self, p: &Pass, t: usize, cin: usize, hk: usize, qscale: f32, conv: View, out: View) -> Result<(), String> {
-        let pso = self.pso("gdn_qk_norm", GDN_SRC, "gdn_qk_norm")?;
+        let pso = self.pso("gdn_qk_norm", self.s.gdn, "gdn_qk_norm")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, conv, 0); set_view(p, out, 1); set_u32(p, cin as u32, 2); set_u32(p, hk as u32, 3); set_f32(p, qscale, 4);
         p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(2 * hk, t), size(32, 1));
@@ -1035,7 +1211,7 @@ impl Kernels {
     #[allow(clippy::too_many_arguments)]
     pub fn gdn_recurrent(&mut self, p: &Pass, t: usize, cin: usize, hk: usize, hv: usize, qkn: View, conv: View, g: View, beta: View, state: View, y: View, mid: Option<View>, nmid: usize) -> Result<(), String> {
         if t >= 64 && mid.is_none() && std::env::var("GDN_PIPE").map(|v| v != "0").unwrap_or(true) && hk == 16 && hv == 48 {
-            let pso = self.pso("gdn_recurrent_pipe", GDNPIPE_SRC, "gdn_recurrent_pipe")?;
+            let pso = self.pso("gdn_recurrent_pipe", self.s.gdnpipe, "gdn_recurrent_pipe")?;
             p.enc.setComputePipelineState(&pso);
             set_view(p, qkn, 0); set_view(p, conv, 1); set_view(p, g, 2); set_view(p, beta, 3); set_view(p, state, 4); set_view(p, y, 5);
             set_u32(p, t as u32, 6); set_u32(p, cin as u32, 7); set_u32(p, hk as u32, 8); set_u32(p, hv as u32, 9);
@@ -1043,7 +1219,7 @@ impl Kernels {
             return Ok(());
         }
         let dvr = std::env::var("GDN_DVR").ok().and_then(|s| s.parse().ok()).unwrap_or(4usize);
-        let src = format!("#define DVR {dvr}\n{GDN_SRC}");
+        let src = format!("#define DVR {dvr}\n{}", self.s.gdn);
         let pso = self.pso(&format!("gdn_recurrent_{dvr}"), &src, "gdn_recurrent")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, qkn, 0); set_view(p, conv, 1); set_view(p, g, 2); set_view(p, beta, 3); set_view(p, state, 4); set_view(p, y, 5);
@@ -1058,7 +1234,7 @@ impl Kernels {
     pub fn gdn_recurrent_verify(&mut self, p: &Pass, t: usize, cin: usize, hk: usize, hv: usize, qkn: View, conv: View, g: View, beta: View, state: View, y: View,
                                 sq: View, sc: View, sg: View, sb: View) -> Result<(), String> {
         let dvr = std::env::var("GDN_DVR").ok().and_then(|s| s.parse().ok()).unwrap_or(4usize);
-        let pso = self.pso(&format!("gdn_recurrent_v_{dvr}"), &format!("#define DVR {dvr}\n#define GVERIFY 1\n{GDN_SRC}"), "gdn_recurrent")?;
+        let pso = self.pso(&format!("gdn_recurrent_v_{dvr}"), &format!("#define DVR {dvr}\n#define GVERIFY 1\n{}", self.s.gdn), "gdn_recurrent")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, qkn, 0); set_view(p, conv, 1); set_view(p, g, 2); set_view(p, beta, 3); set_view(p, state, 4); set_view(p, y, 5);
         set_u32(p, t as u32, 6); set_u32(p, cin as u32, 7); set_u32(p, hk as u32, 8); set_u32(p, hv as u32, 9); set_view(p, state, 10); set_u32(p, 0, 11);
@@ -1071,7 +1247,7 @@ impl Kernels {
     #[allow(clippy::too_many_arguments)]
     pub fn gdn_commit(&mut self, p: &Pass, cin: usize, hk: usize, hv: usize, sq: View, sc: View, sg: View, sb: View, state: View, ctrl: View) -> Result<(), String> {
         let dvr = std::env::var("GDN_DVR").ok().and_then(|s| s.parse().ok()).unwrap_or(4usize);
-        let pso = self.pso(&format!("gdn_recurrent_c_{dvr}"), &format!("#define DVR {dvr}\n#define GCOMMIT 1\n{GDN_SRC}"), "gdn_recurrent")?;
+        let pso = self.pso(&format!("gdn_recurrent_c_{dvr}"), &format!("#define DVR {dvr}\n#define GCOMMIT 1\n{}", self.s.gdn), "gdn_recurrent")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, sq, 0); set_view(p, sc, 1); set_view(p, sg, 2); set_view(p, sb, 3); set_view(p, state, 4); set_view(p, state, 5);
         set_u32(p, 0, 6); set_u32(p, cin as u32, 7); set_u32(p, hk as u32, 8); set_u32(p, hv as u32, 9); set_view(p, state, 10); set_u32(p, 0, 11); set_view(p, ctrl, 16);
@@ -1080,7 +1256,7 @@ impl Kernels {
     }
 
     pub fn gdn_norm_gate(&mut self, p: &Pass, t: usize, hv: usize, eps: f32, y: View, z: View, w: View, out: View) -> Result<(), String> {
-        let pso = self.pso("gdn_norm_gate", GDN_SRC, "gdn_norm_gate")?;
+        let pso = self.pso("gdn_norm_gate", self.s.gdn, "gdn_norm_gate")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, y, 0); set_view(p, z, 1); set_view(p, w, 2); set_view(p, out, 3); set_u32(p, hv as u32, 4); set_f32(p, eps, 5);
         p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(hv, t), size(32, 1));
@@ -1089,7 +1265,7 @@ impl Kernels {
 
     /// Dispatch-overhead probe: `n` tiny dependent dispatches (grid of `threads`).
     pub fn bench_chain(&mut self, p: &Pass, threads: usize, buf: View) -> Result<(), String> {
-        let src = format!("#define ROWW 1024\n{BENCH_SRC}");
+        let src = format!("#define ROWW 1024\n{}", self.s.bench);
         let pso = self.pso("bench_chain", &src, "bench_chain")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, buf, 0);
@@ -1099,7 +1275,7 @@ impl Kernels {
 
     /// Debug: dump the cooperative-tensor element layout (col,row per thread/element) of a BMxBN int32 matmul2d.
     pub fn coop_layout(&mut self, p: &Pass, bm: usize, bn: usize, sg: usize, out: View) -> Result<(), String> {
-        let src = format!("#define COOP_LAYOUT\n#define BM {bm}\n#define BN {bn}\n#define SG {sg}\n{BENCH_SRC}");
+        let src = format!("#define COOP_LAYOUT\n#define BM {bm}\n#define BN {bn}\n#define SG {sg}\n{}", self.s.bench);
         let pso = self.pso(&format!("coop_layout_{bm}_{bn}_{sg}"), &src, "coop_layout")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, out, 0);
@@ -1110,7 +1286,7 @@ impl Kernels {
     /// Debug: element->(dim0,dim1) layout of the left/right input and destination cooperative tensors of a bf16 MxNxK matmul2d (1 simdgroup).
     pub fn coop_in_layout(&mut self, p: &Pass, mm: usize, nn: usize, kk: usize, out: View) -> Result<(), String> {
         let bt = if std::env::var("COOP_BT").map(|v| v == "0").unwrap_or(false) { "false" } else { "true" };
-        let src = format!("#define COOP_IN_LAYOUT\n#define BT {bt}\n#define MM {mm}\n#define NN {nn}\n#define KK {kk}\n{BENCH_SRC}");
+        let src = format!("#define COOP_IN_LAYOUT\n#define BT {bt}\n#define MM {mm}\n#define NN {nn}\n#define KK {kk}\n{}", self.s.bench);
         let pso = self.pso(&format!("coop_in_layout_{mm}_{nn}_{kk}_{bt}"), &src, "coop_in_layout")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, out, 0);
@@ -1120,7 +1296,7 @@ impl Kernels {
 
     /// Debug: int8 matmul2d operand/destination cooperative layouts for an MxNxK single-simdgroup op.
     pub fn coop_i8_layout(&mut self, p: &Pass, mm: usize, nn: usize, kk: usize, out: View) -> Result<(), String> {
-        let src = format!("#define COOP_I8_LAYOUT\n#define MM {mm}\n#define NN {nn}\n#define KK {kk}\n{BENCH_SRC}");
+        let src = format!("#define COOP_I8_LAYOUT\n#define MM {mm}\n#define NN {nn}\n#define KK {kk}\n{}", self.s.bench);
         let pso = self.pso(&format!("coop_i8_layout_{mm}_{nn}_{kk}"), &src, "coop_i8_layout")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, out, 0);
@@ -1131,7 +1307,7 @@ impl Kernels {
     /// Dense int8 GEMM through Metal 4 tensor ops (int8 x int8 -> int32), bench only: C[m,n] = A[m,:] . B[n,:]
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_i8(&mut self, p: &Pass, bm: usize, bn: usize, sg: usize, m: usize, n: usize, k: usize, a: View, b: View, c: View) -> Result<(), String> {
-        let src = format!("#define GEMM_I8\n#define BM {bm}\n#define BN {bn}\n#define SG {sg}\n{BENCH_SRC}");
+        let src = format!("#define GEMM_I8\n#define BM {bm}\n#define BN {bn}\n#define SG {sg}\n{}", self.s.bench);
         let pso = self.pso(&format!("gemm_i8_{bm}_{bn}_{sg}"), &src, "gemm_i8")?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, a, 0); set_view(p, b, 1); set_view(p, c, 2); set_u32(p, m as u32, 3); set_u32(p, n as u32, 4); set_u32(p, k as u32, 5);
@@ -1145,7 +1321,7 @@ impl Kernels {
             0 => ("bench_read_rows", format!("#define CH {param}\n#define ROWW 1024\n"), bytes / (param * 16), 128usize),
             _ => ("bench_read_u32", format!("#define ROWW {param}\n#define CH 8\n"), bytes / (param * 4) * 32, 256usize),
         };
-        let src = format!("{defs}{BENCH_SRC}");
+        let src = format!("{defs}{}", self.s.bench);
         let pso = self.pso(&format!("{func}_{param}"), &src, func)?;
         p.enc.setComputePipelineState(&pso);
         set_view(p, buf, 0); set_view(p, out, 1); set_u32(p, (bytes / 16) as u32, 2);
