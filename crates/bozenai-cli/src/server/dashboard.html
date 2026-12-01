@@ -72,6 +72,33 @@ th:first-child, td:first-child { text-align: left; font-family: var(--mono); }
 .tag.prefill { color: var(--series-2); border-color: currentColor; } .tag.decode { color: var(--series-1); border-color: currentColor; }
 @media (min-width: 1000px) { .tiles { grid-template-columns: repeat(4, 1fr); } }
 .sections { display: grid; grid-template-columns: 1fr; gap: 12px; }
+.tabs { display: flex; gap: 4px; padding: 0 28px; background: var(--surface-1); border-bottom: 1px solid var(--border); }
+.tabs button { background: none; border: 0; border-bottom: 2px solid transparent; color: var(--text-secondary); font: inherit; padding: 9px 14px; cursor: pointer; }
+.tabs button.on { color: var(--text-primary); border-bottom-color: var(--series-1); font-weight: 600; }
+/* chat */
+#chat { margin-bottom: 18px; }
+#chat .head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+#chat .head h2 { margin: 0; flex: 1; }
+#chat label { font-size: 12px; color: var(--text-secondary); display: inline-flex; align-items: center; gap: 5px; }
+#chat input[type=number] { width: 70px; }
+#chat input, #chat textarea, #chat button { font: inherit; font-size: 13px; color: var(--text-primary); background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 5px 9px; }
+#chat button { cursor: pointer; color: var(--text-secondary); }
+#chat button.primary { background: var(--series-1); border-color: var(--series-1); color: #fff; }
+#chat button:disabled { opacity: .45; cursor: default; }
+#msgs { height: calc(100vh - 290px); min-height: 300px; overflow-y: auto; border: 1px solid var(--border); border-radius: 10px; padding: 10px; background: var(--bg); display: flex; flex-direction: column; gap: 10px; resize: vertical; }
+.msg { max-width: 82%; padding: 8px 12px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface-1); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
+.msg.user { align-self: flex-end; background: color-mix(in srgb, var(--series-1) 14%, var(--surface-1)); }
+.msg.error { border-color: var(--crit); color: var(--crit); }
+.msg img { max-width: 220px; max-height: 160px; border-radius: 8px; display: block; margin-bottom: 6px; }
+.msg pre { margin: 6px 0; padding: 8px 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; overflow-x: auto; white-space: pre; font: 12.5px/1.45 var(--mono); }
+.msg code { font: 12.5px var(--mono); background: var(--bg); border-radius: 4px; padding: 0 4px; }
+.msg pre code { background: none; padding: 0; }
+.msg details { color: var(--text-secondary); font-size: 12.5px; margin-bottom: 6px; }
+.msg details > div { white-space: pre-wrap; margin-top: 4px; }
+.msg .stats { color: var(--text-tertiary); font-size: 11.5px; margin-top: 6px; }
+#chat .row { display: flex; gap: 8px; margin-top: 8px; align-items: flex-end; }
+#chat textarea { flex: 1; resize: none; height: 56px; }
+#chat .pending { color: var(--text-tertiary); font-size: 12px; margin-top: 6px; }
 </style>
 </head>
 <body>
@@ -83,7 +110,9 @@ th:first-child, td:first-child { text-align: left; font-family: var(--mono); }
   <span class="pill" id="uptime">up —</span>
   <button class="theme" id="theme" title="Toggle light/dark">◐ theme</button>
 </header>
+<nav class="tabs"><button data-tab="dash" class="on">Dashboard</button><button data-tab="chat">Chat</button></nav>
 <main>
+<div id="tab-dash">
   <section class="tiles">
     <div class="tile"><div class="label">Generating now</div><div class="value" id="t-gen">—<small>tok/s</small></div><div class="sub" id="t-gen-sub">&nbsp;</div></div>
     <div class="tile"><div class="label">Decode speed (p50, last 20)</div><div class="value" id="t-dec">—<small>tok/s</small></div><div class="sub" id="t-tpr">&nbsp;</div></div>
@@ -105,6 +134,27 @@ th:first-child, td:first-child { text-align: left; font-family: var(--mono); }
     <div class="card"><h2>Active sequences</h2><div id="active"></div></div>
     <div class="card"><h2>Recent requests</h2><div id="history"></div></div>
   </section>
+</div>
+<div id="tab-chat" hidden>
+  <section class="card" id="chat">
+    <div class="head">
+      <h2>Chat</h2>
+      <label><input type="checkbox" id="c-think" checked> thinking</label>
+      <label>max tokens <input type="number" id="c-max" value="2048" min="1" step="256"></label>
+      <label>temp <input type="number" id="c-temp" value="0.7" min="0" max="2" step="0.1"></label>
+      <button id="c-clear">New chat</button>
+    </div>
+    <div id="msgs"></div>
+    <div class="pending" id="c-att" hidden></div>
+    <div class="row">
+      <input type="file" id="c-file" accept="image/*" hidden>
+      <button id="c-attach" title="Attach an image">📎</button>
+      <textarea id="c-in" placeholder="Message the model… (Enter sends, Shift+Enter for a new line)"></textarea>
+      <button class="primary" id="c-send">Send</button>
+      <button id="c-stop" disabled>Stop</button>
+    </div>
+  </section>
+</div>
 </main>
 <script>
 const $ = id => document.getElementById(id);
@@ -205,6 +255,91 @@ function render(m) {
       <td>${fmt(r.queue_ms)}</td><td>${fmt(r.ttft_ms)}</td><td>${r.prompt - r.cached >= 32 ? fmt(r.prefill_tps) : '—'}</td><td>${fmt(r.decode_tps, 1)}</td><td>${fmt(r.tok_per_round, 2)}</td><td><span class="tag">${r.finish}</span></td></tr>`).join('') + '</table>'
     : '<div class="empty">No completed requests yet.</div>';
 }
+
+// ---- chat: talks to this server's own /v1/chat/completions (streaming)
+const chat = { hist: [], img: null, ctl: null };
+try { chat.hist = JSON.parse(localStorage.getItem('bozenai.chat') || '[]'); } catch (_) {}
+const saveChat = () => { try { localStorage.setItem('bozenai.chat', JSON.stringify(chat.hist.map(m => ({ role: m.role, text: m.text, img: m.img, reasoning: m.reasoning, stats: m.stats })))); } catch (_) {} };
+function md(s) {   // escape first, then fenced code, inline code
+  return s.split(/```/).map((part, i) => {
+    if (i % 2) { const nl = part.indexOf('\n'); return `<pre><code>${esc(nl >= 0 ? part.slice(nl + 1) : part)}</code></pre>`; }
+    return esc(part).replace(/`([^`\n]+)`/g, '<code>$1</code>');
+  }).join('');
+}
+function drawChat() {
+  const box = $('msgs');
+  box.innerHTML = chat.hist.length ? chat.hist.map(m => {
+    const think = m.reasoning ? `<details ${m.live && !m.text ? 'open' : ''}><summary>thinking</summary><div>${esc(m.reasoning)}</div></details>` : '';
+    return `<div class="msg ${m.role}${m.error ? ' error' : ''}">${m.img ? `<img src="${m.img}">` : ''}${think}${m.error ? esc(m.text) : md(m.text)}${m.stats ? `<div class="stats">${esc(m.stats)}</div>` : ''}</div>`;
+  }).join('') : '<div class="empty">Say something to the model.</div>';
+  box.scrollTop = box.scrollHeight;
+}
+function setBusy(b) { $('c-send').disabled = b; $('c-stop').disabled = !b; $('c-attach').disabled = b; }
+async function sendChat() {
+  const text = $('c-in').value.trim();
+  if (!text && !chat.img) return;
+  const user = { role: 'user', text, img: chat.img };
+  chat.hist.push(user);
+  const bot = { role: 'assistant', text: '', reasoning: '', live: true };
+  chat.hist.push(bot);
+  $('c-in').value = ''; chat.img = null; $('c-att').hidden = true; $('c-file').value = '';
+  setBusy(true); drawChat();
+  const messages = chat.hist.slice(0, -1).filter(m => !m.error && (m.text || m.img)).map(m => ({ role: m.role,
+    content: m.img ? [{ type: 'image_url', image_url: { url: m.img } }, { type: 'text', text: m.text || 'Describe this image.' }] : m.text }));
+  const body = { messages, stream: true, max_tokens: +$('c-max').value || 2048, temperature: +$('c-temp').value,
+    chat_template_kwargs: { enable_thinking: $('c-think').checked } };
+  chat.ctl = new AbortController();
+  const t0 = performance.now(); let usage = null, tFirst = 0;
+  try {
+    const r = await fetch('/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: chat.ctl.signal });
+    if (!r.ok) { let msg = 'HTTP ' + r.status; try { msg = (await r.json()).error.message; } catch (_) {} throw new Error(msg); }
+    const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
+    for (;;) {
+      const { done, value } = await rd.read(); if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let nl; while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
+        if (!line.startsWith('data:')) continue;
+        const d = line.slice(5).trim(); if (d === '[DONE]') continue;
+        let j; try { j = JSON.parse(d); } catch (_) { continue; }
+        if (j.error) throw new Error(j.error.message);
+        if (j.usage) usage = j.usage;
+        const dl = j.choices && j.choices[0] && j.choices[0].delta; if (!dl) continue;
+        if (dl.content || dl.reasoning_content) tFirst = tFirst || performance.now();
+        if (dl.content) bot.text += dl.content;
+        if (dl.reasoning_content) bot.reasoning += dl.reasoning_content;
+        drawChat();
+      }
+    }
+    if (!usage && !bot.text && !bot.reasoning) throw new Error('the server closed the stream without a reply');
+    if (usage) { const dt = (performance.now() - (tFirst || t0)) / 1000, n = usage.completion_tokens;
+      bot.stats = `${n} tokens · ${fmt(n / Math.max(dt, 1e-3), 1)} tok/s · ${fmt((tFirst || performance.now()) - t0)} ms to first token`; }
+  } catch (e) {
+    if (e.name === 'AbortError') bot.stats = 'stopped';
+    else { bot.error = true; bot.text = (bot.text ? bot.text + '\n\n' : '') + 'Error: ' + e.message; }
+  }
+  bot.live = false; chat.ctl = null; saveChat(); setBusy(false); drawChat();
+}
+$('c-send').onclick = sendChat;
+$('c-stop').onclick = () => chat.ctl && chat.ctl.abort();
+$('c-in').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!$('c-send').disabled) sendChat(); } };
+$('c-clear').onclick = () => { if (chat.ctl) chat.ctl.abort(); chat.hist = []; saveChat(); drawChat(); };
+$('c-attach').onclick = () => $('c-file').click();
+$('c-file').onchange = () => {
+  const f = $('c-file').files[0]; if (!f) return;
+  const rd = new FileReader();
+  rd.onload = () => { chat.img = rd.result; $('c-att').hidden = false; $('c-att').textContent = '📎 ' + f.name + ' attached'; };
+  rd.readAsDataURL(f);
+};
+drawChat();
+function showTab(t) {
+  document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === t));
+  $('tab-dash').hidden = t !== 'dash'; $('tab-chat').hidden = t !== 'chat';
+  history.replaceState(null, '', t === 'chat' ? '#chat' : location.pathname + location.search);
+  if (t === 'dash' && last) render(last); else { drawChat(); $('c-in').focus(); }
+}
+document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => showTab(b.dataset.tab));
+if (location.hash === '#chat') showTab('chat');
 
 // live updates over SSE; reconnects on its own, falls back to polling if the stream is unavailable
 function connect() {
