@@ -2239,7 +2239,7 @@ fn generate(a: &[String]) -> Result<(), String> {
     let so = sampling_opts(a, "generate")?;
     let sampler = Sampler { temp: so.0, top_k: if so.2 == 0 { 64 } else { so.2 }, top_p: so.1, rng: so.3 };
     let thinking = config::flag(a, "--think", "--no-think", "generate", "thinking", true);
-    let effort = match config::opt(a, "--effort", "generate", "effort").as_deref() { Some("low") => tokenizer::Effort::Low, Some("medium") => tokenizer::Effort::Medium, _ => tokenizer::Effort::Xhigh };
+    let effort = config::opt(a, "--effort", "generate", "effort").as_deref().and_then(tokenizer::Effort::parse).map_or(tokenizer::Effort::Xhigh, |e| e.1);
     let t_load = Instant::now();
     let tk = tokenizer::Tokenizer::load(&model)?;
     let dev = metal_rt::Device::new()?;
@@ -2853,7 +2853,7 @@ fn chat(a: &[String]) -> Result<(), String> {
     let ctx: usize = config::opt_parse(a, "--ctx", "chat", "ctx", 32768)?;
     let max_tokens: usize = config::opt_parse(a, "--max-tokens", "chat", "max_tokens", 1024)?;
     let thinking = config::flag(a, "--think", "--no-think", "chat", "thinking", true);
-    let effort = match config::opt(a, "--effort", "chat", "effort").as_deref() { Some("low") => tokenizer::Effort::Low, Some("medium") => tokenizer::Effort::Medium, _ => tokenizer::Effort::Xhigh };
+    let effort = config::opt(a, "--effort", "chat", "effort").as_deref().and_then(tokenizer::Effort::parse).map_or(tokenizer::Effort::Xhigh, |e| e.1);
     let samp = spec_sampling(sampling_opts(a, "chat")?);
     // one-shot: a prompt argument, --prompt / --prompt-file, or text piped on stdin -> answer once and exit
     let mut oneshot: Option<String> = match arg_val(a, "--prompt-file") {
@@ -2880,7 +2880,8 @@ fn chat(a: &[String]) -> Result<(), String> {
         let vcfg = vision::VisionCfg::load(&model);
         for f in &image_files { images.push(vision::preprocess(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?, &vcfg)?); }
     }
-    let mut image_text = Some(vision::QWEN_IMAGE_TEXT.repeat(images.len())).filter(|t| !t.is_empty());
+    let itext = vision::VisionCfg::load(&model).image_text();
+    let mut image_text = Some(itext.repeat(images.len())).filter(|t| !t.is_empty());
     if interactive { eprintln!("[warming up ...]"); }
     engine.warmup(&tk, ctx, thinking, effort, false)?;
     engine.enable_prefix();
@@ -2912,7 +2913,7 @@ fn chat(a: &[String]) -> Result<(), String> {
             eprintln!("[context full ({} tokens); use /reset]", ids.len()); hist.pop(); continue;
         }
         let mut utf8 = tokenizer::Utf8Stream::default();
-        let mut splitter = reasoning::ThinkSplit::new(reasoning::prompt_opens_thinking(&prompt));
+        let mut splitter = reasoning::Splitter::for_prompt(&prompt, false);
         let mut answer = String::new();
         let dim = std::io::IsTerminal::is_terminal(&std::io::stderr());
         let mut emit = |reason: bool, piece: &str| {
@@ -2932,7 +2933,7 @@ fn chat(a: &[String]) -> Result<(), String> {
         let stats = if images.is_empty() { engine.generate(req, &mut on_tok)? } else { engine.generate_vision(req, &images, &mut on_tok)? };
         splitter.finish(stats.n >= max_tokens, &mut emit);
         println!();
-        if splitter.reasoning_tokens > 0 { eprintln!(); }
+        if splitter.reasoning_tokens() > 0 { eprintln!(); }
         eprintln!("{}", stats.line(ids.len()));
         hist.push(("assistant".into(), answer.trim_end().into()));
     }
@@ -4244,7 +4245,7 @@ fn bench_remote(a: &[String], url: &str, so: (f32, f32, usize, u64), reps: usize
     Ok(())
 }
 
-const DEV_COMMANDS: &[&str] = &["dev", "batch-bench", "vision-pre-test", "vit-test", "bench-qmv-wide", "inspect", "qmv-test", "hc-test", "moe-test", "bench-gemm", "bench-qgemm", "bench-moe", "gdn-test", "bench-gdn", "profile-gdn", "attn-test", "bench-attn", "bench-dispatch", "inkling-test", "inkling-load", "model-test", "layer-test", "tok-test", "tok-dump", "generate-dev", "profile-model", "moe-prefill-test", "hc-fused-test", "bench-moe-t", "bench-moe-prefill", "bench-moe-stages", "bench-hc-stages", "idx-test", "decode-bench", "mtp-accept", "spec-test", "verify-test", "row-diag", "prefill-test", "det-test", "pf-det", "chat-test", "bench-overlap", "bench-i8", "bench-dense-a8", "chunk-test", "bench-layout-i8", "bench-layout-in", "bench-qmv-mt", "bench-hc-prefill", "ppl", "bench-layout", "bench-moe-a8", "bench-bw", "bench-qmv", "q35-test", "q35-probe", "q35-recur", "q35-bench-qmv", "q35-bench-qverify", "qverify-unit", "qverify-probe", "attn-row-test", "verify-diff", "q35-profile", "q35-bench-attn", "q35-gqa-test", "q35-bench-a8", "q35-mtp-tf", "gguf-diff"];
+const DEV_COMMANDS: &[&str] = &["dev", "batch-bench", "vision-pre-test", "vit-test", "bench-qmv-wide", "inspect", "qmv-test", "hc-test", "moe-test", "bench-gemm", "bench-qgemm", "bench-moe", "gdn-test", "bench-gdn", "profile-gdn", "attn-test", "bench-attn", "bench-dispatch", "inkling-test", "inkling-load", "ink-vit-test", "model-test", "layer-test", "tok-test", "tok-dump", "generate-dev", "profile-model", "moe-prefill-test", "hc-fused-test", "bench-moe-t", "bench-moe-prefill", "bench-moe-stages", "bench-hc-stages", "idx-test", "decode-bench", "mtp-accept", "spec-test", "verify-test", "row-diag", "prefill-test", "det-test", "pf-det", "chat-test", "bench-overlap", "bench-i8", "bench-dense-a8", "chunk-test", "bench-layout-i8", "bench-layout-in", "bench-qmv-mt", "bench-hc-prefill", "ppl", "bench-layout", "bench-moe-a8", "bench-bw", "bench-qmv", "q35-test", "q35-probe", "q35-recur", "q35-bench-qmv", "q35-bench-qverify", "qverify-unit", "qverify-probe", "attn-row-test", "verify-diff", "q35-profile", "q35-bench-attn", "q35-gqa-test", "q35-bench-a8", "q35-mtp-tf", "gguf-diff"];
 
 const HELP: &str = "bozenai - fast local LLM inference on Apple Silicon (Metal)
 
@@ -4319,6 +4320,59 @@ fn it_round(v: &[f32]) -> Vec<f32> { v.iter().map(|x| f32::from_bits((it_bf(*x) 
 fn it_get_bf(b: &metal_rt::Buffer, n: usize) -> Vec<f32> { bf16_bytes(metal_rt::read_bytes(b, n * 2)) }
 fn it_get_f32(b: &metal_rt::Buffer, n: usize) -> Vec<f32> { metal_rt::read_bytes(b, n * 4).chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() }
 fn it_get_i32(b: &metal_rt::Buffer, n: usize) -> Vec<i32> { metal_rt::read_bytes(b, n * 4).chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect() }
+
+/// `bozenai ink-vit-test <model> <oracle_dir> <image>`: Inkling 2 image preprocessing and vision tower against the
+/// mlx_vlm dumps of oracle/inkling_vision_ref.py (rel_rms per stage).
+fn ink_vit_test(model: PathBuf, oracle: PathBuf, image: PathBuf) -> Result<(), String> {
+    let rd = |name: &str| -> Result<Vec<f32>, String> {
+        let b = std::fs::read(oracle.join(name)).map_err(|e| format!("{name}: {e}"))?;
+        Ok(b.chunks(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    };
+    let rel = |a: &[f32], b: &[f32]| -> f64 {
+        let (mut d, mut n) = (0f64, 0f64);
+        for (x, y) in a.iter().zip(b) { d += ((x - y) as f64).powi(2); n += (*y as f64).powi(2); }
+        (d / n.max(1e-30)).sqrt()
+    };
+    let cfg = vision::VisionCfg::load(&model);
+    if !cfg.inkling { return Err("not an Inkling 2 checkpoint".into()); }
+    let img = vision::preprocess(&std::fs::read(&image).map_err(|e| e.to_string())?, &cfg)?;
+    let (_, rows, cols) = img.grid;
+    // the processor's 40 x 40 blocks [cells][40][40][3] -> our patch order (block, sub-patch, y, x, c)
+    let pv = rd("pixel_values.f32")?;
+    let (ps, ms) = (cfg.patch, cfg.merge);
+    let bs = ps * ms;
+    let mut want = vec![0f32; img.patches.len()];
+    for cell in 0..rows * cols { for m1 in 0..ms { for m2 in 0..ms { for y in 0..ps { for x in 0..ps { for c in 0..3 {
+        want[(((cell * ms + m1) * ms + m2) * ps * ps + y * ps + x) * 3 + c] = pv[((cell * bs + m1 * ps + y) * bs + m2 * ps + x) * 3 + c];
+    } } } } } }
+    println!("pixels      grid {rows}x{cols}  rel_rms {:.2e}", rel(&img.patches, &want));
+    let ck = weights::Checkpoint::open(&model)?;
+    let dev = metal_rt::Device::new()?;
+    let mut vit = arch::inkling2::vit::Vit::load(&ck, &dev)?;
+    let out = dev.alloc(img.n_tokens * vit.out_hidden * 2)?;
+    let mut stages: Vec<(String, Vec<f32>)> = Vec::new();
+    let mut dbg = |name: &str, b: &metal_rt::Buffer, r: usize, c: usize| {
+        let by = metal_rt::read_bytes(b, r * c * 2);
+        stages.push((name.to_string(), by.chunks(2).map(|x| f32::from_bits((u16::from_le_bytes([x[0], x[1]]) as u32) << 16)).collect()));
+    };
+    let t0 = Instant::now();
+    vit.forward(&dev, &img, &out, Some(&mut dbg))?;
+    let el = t0.elapsed();
+    for (name, got) in &stages {
+        if let Ok(w) = rd(&format!("{name}.f32")) {
+            // with an fp32 reference dump (VREF_F32=1): our error and the bf16 reference's own error against it
+            let f = rd(&format!("{name}_fp32.f32")).ok();
+            let extra = f.map_or(String::new(), |f| format!("   vs fp32: ours {:.2e}, mlx bf16 {:.2e}", rel(got, &f), rel(&w, &f)));
+            println!("{name:<11} rel_rms {:.2e}{extra}", rel(got, &w));
+        }
+    }
+    let by = metal_rt::read_bytes(&out, img.n_tokens * vit.out_hidden * 2);
+    let got: Vec<f32> = by.chunks(2).map(|x| f32::from_bits((u16::from_le_bytes([x[0], x[1]]) as u32) << 16)).collect();
+    let fw = rd("features.f32")?;
+    let extra = rd("features_fp32.f32").ok().map_or(String::new(), |f| format!("   vs fp32: ours {:.2e}, mlx bf16 {:.2e}", rel(&got, &f), rel(&fw, &f)));
+    println!("features    rel_rms {:.2e}{extra}  ({} tokens, {:.1?} incl. pipeline compile)", rel(&got, &fw), img.n_tokens, el);
+    Ok(())
+}
 
 /// `bozenai inkling-test`: each Inkling 2 kernel against its CPU reference (random inputs).
 fn inkling_test() -> Result<(), String> {
@@ -4917,6 +4971,7 @@ fn run() -> Result<(), String> {
         Some("vit-test") => vit_test(&a),
         Some("bench-qmv-wide") => bench_qmv_wide(&a),
         Some("inkling-test") => inkling_test(),
+        Some("ink-vit-test") => ink_vit_test(arg(2, "bozenai ink-vit-test <model_dir> <oracle_dir> <image>")?.into(), arg(3, "oracle_dir")?.into(), arg(4, "image")?.into()),
         Some("inkling-load") => inkling_load(config::resolve_model(&a)?),
         Some("model-test") => model_test(arg(2, "bozenai model-test <model_dir> <oracle_dir> <prompt>")?.into(), arg(3, "bozenai model-test <model_dir> <oracle_dir> <prompt>")?.into(), arg(4, "bozenai model-test <model_dir> <oracle_dir> <prompt>")?),
         Some("layer-test") => layer_test(arg(2, "bozenai layer-test <model_dir> <oracle_dir> <prompt>")?.into(), arg(3, "bozenai layer-test <model_dir> <oracle_dir> <prompt>")?.into(), arg(4, "bozenai layer-test <model_dir> <oracle_dir> <prompt>")?),

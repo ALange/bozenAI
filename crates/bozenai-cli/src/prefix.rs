@@ -22,9 +22,13 @@ pub fn enable(budget_gb: f64) { *CACHE.lock().unwrap() = Some(PrefixCache { entr
 pub fn disable() { *CACHE.lock().unwrap() = None; }
 pub fn enabled() -> bool { CACHE.lock().unwrap().is_some() }
 /// (entries, bytes held, budget bytes) for the serve dashboard; `None` while the cache is off.
+/// Usage published by the other architectures' prefix caches (27B, Inkling 2): (entries, bytes, budget).
+static PUBLISHED: Mutex<Option<(usize, usize, usize)>> = Mutex::new(None);
+pub fn publish(entries: usize, bytes: usize, budget: usize) { *PUBLISHED.lock().unwrap() = Some((entries, bytes, budget)); }
+
 pub fn usage() -> Option<(usize, usize, usize)> {
     let g = CACHE.lock().unwrap();
-    let pc = g.as_ref()?;
+    let Some(pc) = g.as_ref() else { return *PUBLISHED.lock().unwrap() };
     let bytes = pc.entries.iter().map(|e| e.kv.iter().map(|l| l.k.len() * 2 + l.raw.len() + l.pooled.len()).sum::<usize>()
         + e.snaps.iter().map(|s| s.bytes()).sum::<usize>()).sum();
     Some((pc.entries.len(), bytes, pc.budget))

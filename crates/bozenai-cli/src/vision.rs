@@ -21,14 +21,35 @@ pub struct VImage {
 }
 
 pub struct VisionCfg { pub patch: usize, pub merge: usize, pub temporal: usize, pub min_pixels: usize, pub max_pixels: usize,
-                       pub mean: [f32; 3], pub std: [f32; 3], pub max_side: usize }
+                       pub mean: [f32; 3], pub std: [f32; 3], pub max_side: usize,
+                       /// Inkling 2's processor: no resize, padding to (patch * merge)-px blocks, one token per block
+                       pub inkling: bool }
 impl Default for VisionCfg {
-    fn default() -> Self { Self { patch: 16, merge: 2, temporal: 2, min_pixels: 65536, max_pixels: 16777216, mean: [0.5; 3], std: [0.5; 3], max_side: 2048 } }
+    fn default() -> Self { Self { patch: 16, merge: 2, temporal: 2, min_pixels: 65536, max_pixels: 16777216, mean: [0.5; 3], std: [0.5; 3], max_side: 2048, inkling: false } }
 }
+/// Inkling 2's image placeholder (the chat template renders each image as its own `<|content_image|>` message).
+pub const INKLING_IMAGE_TEXT: &str = "<|content_image|><|unused_200054|>";
 impl VisionCfg {
+    /// The text the prompt carries for one image (expanded to one placeholder per image token before encoding).
+    pub fn image_text(&self) -> &'static str { if self.inkling { INKLING_IMAGE_TEXT } else { QWEN_IMAGE_TEXT } }
     /// From the checkpoint's preprocessor_config.json (size.shortest_edge / longest_edge = min / max pixels, as oMLX reads it).
     pub fn load(model: &std::path::Path) -> Self {
         let mut c = Self::default();
+        // Inkling 2: processor_config.json { image_processor: { Inkling2ImageProcessor, size 40 x 40, mean / std } }
+        if let Some(j) = std::fs::read_to_string(model.join("processor_config.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
+            let ip = &j["image_processor"];
+            if ip["image_processor_type"].as_str() == Some("Inkling2ImageProcessor") {
+                c.inkling = true;
+                let block = ip["size"]["height"].as_u64().unwrap_or(40) as usize;
+                let vc = std::fs::read_to_string(model.join("config.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+                c.merge = vc.as_ref().and_then(|v| v["vision_config"]["adapter_merge_size"].as_u64()).unwrap_or(2) as usize;
+                c.patch = block / c.merge;
+                for (dst, key) in [(&mut c.mean, "image_mean"), (&mut c.std, "image_std")] {
+                    if let Some(a) = ip[key].as_array() { for (i, v) in a.iter().take(3).enumerate() { dst[i] = v.as_f64().unwrap_or(0.5) as f32; } }
+                }
+                return c;
+            }
+        }
         let Ok(t) = std::fs::read_to_string(model.join("preprocessor_config.json")) else { return c };
         let Ok(j) = serde_json::from_str::<serde_json::Value>(&t) else { return c };
         let u = |v: &serde_json::Value| v.as_u64().map(|x| x as usize);
@@ -233,6 +254,7 @@ pub fn preprocess(bytes: &[u8], cfg: &VisionCfg) -> Result<VImage, String> {
 }
 
 pub fn preprocess_rgb(img: &Rgb, cfg: &VisionCfg, hash: u64) -> Result<VImage, String> {
+    if cfg.inkling { return Ok(preprocess_inkling(img, cfg, hash)); }
     let factor = cfg.patch * cfg.merge;
     let (rh, rw) = smart_resize(img.h, img.w, factor, cfg.min_pixels, cfg.max_pixels)?;
     let r = if rh != img.h || rw != img.w { resize(img, rw, rh, false) } else { Rgb { w: img.w, h: img.h, px: img.px.clone() } };
@@ -252,6 +274,32 @@ pub fn preprocess_rgb(img: &Rgb, cfg: &VisionCfg, hash: u64) -> Result<VImage, S
         n += 1;
     } } } }
     Ok(VImage { patches, grid: (1, gh, gw), n_tokens: gh * gw / (ms * ms), hash })
+}
+
+/// Inkling 2 (transformers' Inkling2ImageProcessor): no resize; pad right / bottom to (patch * merge)-px blocks with -1
+/// on the 0-255 scale, normalize ((v / 255 - mean) / std), one token per block in raster order. Patch vectors in the
+/// tower's order: block, then its merge x merge sub-patches (row-major), each patch (y, x, channel).
+pub fn preprocess_inkling(img: &Rgb, cfg: &VisionCfg, hash: u64) -> VImage {
+    let (ps, ms) = (cfg.patch, cfg.merge);
+    let bs = ps * ms;
+    let (rows, cols) = (img.h.div_ceil(bs), img.w.div_ceil(bs));
+    let pv = 3 * ps * ps;
+    let mut patches = vec![0f32; rows * cols * ms * ms * pv];
+    let pad: [f32; 3] = std::array::from_fn(|c| (-1.0f32 / 255.0 - cfg.mean[c]) / cfg.std[c]);
+    let mut n = 0usize;
+    for r in 0..rows { for cc in 0..cols { for m1 in 0..ms { for m2 in 0..ms {
+        let dst = &mut patches[n * pv..(n + 1) * pv];
+        for y in 0..ps { for x in 0..ps {
+            let (yy, xx) = (r * bs + m1 * ps + y, cc * bs + m2 * ps + x);
+            for c in 0..3 {
+                dst[(y * ps + x) * 3 + c] = if yy < img.h && xx < img.w {
+                    (img.px[(yy * img.w + xx) * 3 + c] as f32 / 255.0 - cfg.mean[c]) / cfg.std[c]
+                } else { pad[c] };
+            }
+        } }
+        n += 1;
+    } } } }
+    VImage { patches, grid: (1, rows, cols), n_tokens: rows * cols, hash }
 }
 
 pub fn hash_bytes(b: &[u8]) -> u64 {

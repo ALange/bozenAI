@@ -99,6 +99,7 @@ Aggregate decode throughput of 1 / 2 / 4 / 8 clients sending code and prose prom
 |---|---|---|---|
 | Qwen3.8-Flash-Next | 253 / 163 / 720 ms | **107 / 119 / 159 ms** | 126-149 / **158-166 tok/s** |
 | Qwen3.8-27B | 316 / 242 / 747 ms | **74 / 88 / 145 ms** | 83-92 / **93-108 tok/s** |
+| Inkling-2-Mini | 167 / 208 / 300 ms | **55 / 64 / 84 ms** | 117-129 / **122-148 tok/s** |
 
 Raw outputs, methodology and the chart generator are in [`bench/results/`](bench/results) and
 [`bench/make_h2h_chart.py`](bench/make_h2h_chart.py). Run-to-run variation on long runs is up to ~10% (thermal state).
@@ -109,10 +110,11 @@ Raw outputs, methodology and the chart generator are in [`bench/results/`](bench
 |---|---|---|---|---|
 | **Qwen3.8-Flash-Next** | `qwen4_exp`: 48-layer hybrid MoE (gated-delta-net + sparse attention, 512 experts, hyper-connections, MTP) | MLX affine 6-bit (`oQ6e-mtp`) or GGUF; auto-derived 4-bit sidecars | **up to 1M** (native 256k) | Main target, fastest; images; `--concurrency` |
 | **Qwen3.8-27B** | `qwen3_5`: dense, 48 gated-delta-net + 16 full-attention layers, MTP | MLX affine 4-bit (g64) or GGUF | 256k | Supported; images; `--concurrency` |
-| **Inkling-2-Mini** | `inkling2_loop`: 24-layer looped MoE (layers 6-17 run 3 times), 128 experts top-8, relative-band attention, nvfp4/mxfp8 experts, DSpark drafter | MLX oQ8 (8-bit affine trunk, native nvfp4/mxfp8 experts) | 1M | Supported (text; [docs/inkling2.md](docs/inkling2.md)) |
+| **Inkling-2-Mini** | `inkling2_loop`: 24-layer looped MoE (layers 6-17 run 3 times), 128 experts top-8, relative-band attention, nvfp4/mxfp8 experts, DSpark drafter | MLX oQ8 (8-bit affine trunk, native nvfp4/mxfp8 experts) | 1M | Supported; images ([docs/inkling2.md](docs/inkling2.md)) |
 
-Vision is detected from the checkpoint (`vision_config`): the Qwen3-VL vision tower runs on its own kernel set, image
-features are cached by content, and the prefix cache keys images by content so a repeated image is never re-encoded.
+Vision is detected from the checkpoint (`vision_config`): each model's vision tower (Qwen3-VL for the Qwen models,
+Inkling 2's own tower) runs on its own kernel set, image features are cached by content, and the prefix cache keys
+images by content so a repeated image is never re-encoded.
 
 The architecture is detected from `config.json`. A checkpoint without a matching kernel set is reported and refused,
 never run incorrectly. Each architecture has its own complete set of Metal kernels, tuned for its shapes.
@@ -187,7 +189,7 @@ bozenai chat                                   # interactive; /reset clears the 
 bozenai chat "Explain MoE routing"             # one-shot: answer on stdout, timing on stderr
 bozenai chat --model Qwen3.8-27B "Hi"          # pick a model by part of its name
 cat report.md | bozenai chat --no-think        # prompt from stdin
-bozenai chat --image photo.jpg "What is in this picture?"   # vision models (Qwen3.8-Flash-Next / 27B)
+bozenai chat --image photo.jpg "What is in this picture?"   # vision models (all three)
 ```
 
 ### OpenAI-compatible server
@@ -218,7 +220,9 @@ print(r.choices[0].message.content)
 ```
 
 Supported request fields: `messages`, `max_tokens` / `max_completion_tokens`, `stream` (with usage in the final chunk),
-`temperature`, `top_p`, `top_k`, `seed`, `chat_template_kwargs.enable_thinking`, and images as `image_url` data URIs
+`temperature`, `top_p`, `top_k`, `seed`, `chat_template_kwargs.enable_thinking`, `reasoning_effort` (none / low /
+medium / high / xhigh), `tools` with `tool_calls` / `tool` messages in the history (Inkling-2-Mini; responses carry
+OpenAI `tool_calls` and `finish_reason: "tool_calls"`, also streamed), and images as `image_url` data URIs
 (OpenAI style) or base64 `image` blocks (Anthropic style). Endpoints: `POST /v1/chat/completions`, `GET /v1/models`,
 `GET /` (dashboard), `GET /metrics`, `GET /metrics/stream`.
 
@@ -281,8 +285,7 @@ crates/
   256k.
 - **Pipelined prefill.** Prefill runs in chunks; the CPU prepares the next chunk while the GPU runs the current one.
   The gated-delta-net recurrence uses a software-pipelined kernel.
-- **Prefix cache** (Flash Next, 27B). Repeated system prompts, chat history and images are not re-processed (24 GB by
-  default).
+- **Prefix cache** (all three models). Repeated system prompts, chat history and images are not re-processed.
 - **Concurrent requests.** `--concurrency N` switches to a separate batched kernel set (the single-user kernels are
   untouched): every active request's speculative rows go through one GPU pass, with per-request attention and state
   updates running side by side.
@@ -313,7 +316,8 @@ Details: [`bench/results/2026-11-28-long-reasoning.md`](bench/results/2026-11-28
 
 - Three model families so far: Qwen3.8-Flash-Next, Qwen3.8-27B and Inkling-2-Mini.
 - Concurrent serving (`--concurrency`) is for Flash Next and 27B, and is text only; other models queue requests.
-- Images: Qwen3.8-Flash-Next and 27B; Inkling-2-Mini's vision tower is not supported yet.
+- Tool calling (`tools` / `tool_calls`) is implemented for Inkling-2-Mini; the Qwen models answer requests that carry
+  `tools` with an error for now.
 - Tested on one machine (M5 Ultra, 256 GB).
 
 ## License

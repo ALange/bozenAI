@@ -20,8 +20,8 @@ coalesced over 1024 threads), the whole token now uses one command buffer instea
 kernels no longer re-format their 30 KB source on every dispatch. Remaining hot spot: the expert matvecs are ~14 ms
 of the 45 ms step (764 MB of expert weights per token at ~55 GB/s effective), then `router`+norm/conv overhead.
 
-Known gaps: (a) no chunked prefill, so the prompt runs through the decode path
-(~4 tok/s overall); (b) `chat` prints the raw role/thinking markers and the model ignores effort `0` (it still
+Known gaps (2026-11-29; (a)-(c) fixed since, see below): (a) no chunked prefill, so the prompt runs through the decode
+path (~4 tok/s overall); (b) `chat` prints the raw role/thinking markers and the model ignores effort `0` (it still
 thinks); (c) the experts are SIMT matvecs, so there is no prefill GEMM yet. The full layers' log-tau now scales `q`
 as well as the mask, but nothing above the 8192-token floor has been run. Everything below is the layout as it
 exists in the checkpoint on disk
@@ -346,3 +346,48 @@ Results: bench/results/2026-12-01-inkling2.md.
   EXT). BOZEN_INK_FLASH_V1=1 = matmul2d tile version.
 - Chunks: separate MoE combine (the fused combine-conv recomputes the sum per tap).
 Long-context decode: attn_dec3 with 256-key splits (attn_dec4 lane-per-key variant was slower: uncoalesced K).
+
+## Usability fixes (2026-12-01)
+- Replies are parsed per the checkpoint's `response_template` (`reasoning::ChannelSplit`): `<|content_thinking|>`
+  messages -> reasoning (`reasoning_content` in serve, dimmed stderr in chat), `content_text` / tool-error / tool-text
+  (and raw tool JSON / XML) -> content; markers never reach the output; `--reasoning-format inline` wraps the thinking
+  in `<think>`. The model still writes a short thinking message at effort 0 (its trained behaviour; oMLX renders the
+  template's default effort 0.9 because the template does not read enable_thinking).
+- `reasoning_effort` per request (none / minimal / low / medium / high / xhigh / max; top level or in
+  chat_template_kwargs) and `--effort high`; `high` = 0.9 (the template default).
+- Tokenizer: the checkpoint uses the o200k pre-tokenizer (case-aware words with attached contractions, 1-3 digit
+  numbers, `[\r\n/]*` after symbol runs) and `ignore_merges` (a piece that is a vocabulary entry is emitted whole).
+  Both implemented (`pretokenize_o200k`, selected from tokenizer.json); 91/91 mixed code / prose / multilingual / emoji /
+  edge-case segments now give ids identical to HF `tokenizers` (before: 53/91 - every multi-digit number differed).
+
+## Vision + prefix cache (2026-12-01)
+- Tower `arch/inkling2/vit.rs` on its own kernel set `kernels::inkling2_vision` (copy of the Qwen3-VL set with 64-dim
+  heads, interleaved-pair 2D rotary from a [n][32] angle table, layer scale in the bias epilogue, row scatter). Weights:
+  `vision_tower.backbone.*` (ln_pre / ln_1 / ln_2 / ls_*.gamma / mlp.c_fc / c_proj), q|k|v fused at load, projector
+  `proj_in` / `proj_out` without biases. CLS row first; position grid 32x32 resized like F.interpolate(bilinear,
+  align_corners=False) in fp32 on the CPU.
+- Preprocessing (`vision::preprocess_inkling`): oMLX's server-level RGB conversion + 2048-px cap, then no resize: pad to
+  40-px blocks with -1 (0-255 scale), normalize, one image token per block. Placeholder `<|content_image|><|unused_200054|>`
+  (id from processor_config.json + tokenizer.json); the template renders each image as its own message.
+- Features replace the image rows after the embedding norm (as mlx_vlm's get_input_embeddings), per prefill chunk.
+- Accuracy (`ink-vit-test`, oracle/inkling_vision_ref.py, VREF_F32=1 for the fp32 reference): pixels exact; features
+  2.82e-2 from fp32 vs mlx bf16's own 2.83e-2.
+- Prefix cache (`arch/inkling2/prefix.rs`, BOZEN_INK_PREFIX_GB, default 8): per-visit KV rows (last 1024 for sliding
+  visits), conv windows and the DSpark ring at one boundary per prompt (after the last image message, else the last
+  2048 multiple); image placeholders keyed by content hash. Prefill is one shared function for both generation loops.
+- Image requests vs isolated oMLX (repeated image, new question; small / medium / large): TTFT 55 / 64 / 84 ms vs
+  167 / 208 / 300 ms, decode 148 / 131 / 122 vs 129 / 121 / 117 tok/s.
+- Measurement note: the shared oMLX serving users competes for the GPU (single-token step 8.4 -> 13.6 ms while it was
+  busy) - stop it for any timing.
+
+## Tool calling + dashboard (2026-12-01)
+- Requests: `tools` -> the template's `tool_declare` block (specs {description, name, parameters, type}, sorted keys,
+  compact JSON); assistant `tool_calls` (arguments re-serialized with sorted keys) and `reasoning_content` in the
+  history; `tool` messages named by `name` or by the `tool_call_id` they answer. The server encodes these into the
+  (role, content) list (`TOOLS_ROLE`, `tool:NAME`, `REASON` / `CALL` / `SEP` sentinels) and `inkling2::chat_prompt`
+  renders them. A full tool conversation renders byte-identically to transformers' apply_chat_template with the
+  checkpoint's chat_template.jinja.
+- Replies: `<|message_model|>NAME<|content_invoke_tool_json|>{"name":..,"args":{..}}<|end_message|>` messages are
+  collected by the channel splitter and returned as OpenAI `tool_calls` (arguments as a JSON string), streamed as one
+  delta, `finish_reason: "tool_calls"`, content null when empty. Round trip checked live (call -> tool result -> answer).
+- Dashboard: 27B and Inkling prefix caches publish their usage (entries / bytes / budget) to `/metrics`.

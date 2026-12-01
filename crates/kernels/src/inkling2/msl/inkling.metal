@@ -2353,3 +2353,10 @@ kernel void router_mma(device const float* x [[buffer(0)]], device const float* 
         if (r0 + rr < T) sc[(ulong)(r0 + rr) * 128 + e0 + e % 32] = 1.0f / (1.0f + exp(-st[sg][e]));
     }
 }
+
+// x[rows[i]] = feat[fidx[i]] (image features into a chunk's embedded rows; H = 2304)
+kernel void scatter_rows(device const bfloat* feat [[buffer(0)]], device const uint* fidx [[buffer(1)]], device const uint* rows [[buffer(2)]],
+                         device bfloat* x [[buffer(3)]], constant uint& H [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+    const uint d = gid.x, i = gid.y;
+    if (d < H) x[(ulong)rows[i] * H + d] = feat[(ulong)fidx[i] * H + d];
+}

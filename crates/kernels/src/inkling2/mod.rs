@@ -1083,3 +1083,14 @@ impl Kernels {
         Ok(())
     }
 }
+
+impl Kernels {
+    /// x[rows[i]] = feat[fidx[i]] for n rows of H.
+    pub fn scatter_rows(&mut self, p: &Pass, feat: View, fidx: View, rows: View, x: View, n: usize) -> Result<(), String> {
+        let pso = self.plain("scatter_rows")?;
+        p.enc.setComputePipelineState(&pso);
+        set_view(p, feat, 0); set_view(p, fidx, 1); set_view(p, rows, 2); set_view(p, x, 3); set_u32(p, H as u32, 4);
+        p.pre(); p.enc.dispatchThreads_threadsPerThreadgroup(size(H, n), size(256, 1));
+        Ok(())
+    }
+}

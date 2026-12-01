@@ -239,7 +239,12 @@ fn qwen35_shape_ok(t: &serde_json::Value) -> bool {
 pub fn vision(dir: &Path) -> Option<u32> {
     let c: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).ok()?).ok()?;
     if c.get("vision_config").is_none() || c["language_model_only"].as_bool() == Some(true) { return None; }
-    c["image_token_id"].as_u64().map(|x| x as u32)
+    if let Some(x) = c["image_token_id"].as_u64() { return Some(x as u32); }
+    // Inkling 2: processor_config.json names the token; tokenizer.json gives its id
+    let pc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("processor_config.json")).ok()?).ok()?;
+    let name = pc["image_token"].as_str()?;
+    let tk: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("tokenizer.json")).ok()?).ok()?;
+    tk["added_tokens"].as_array()?.iter().find(|a| a["content"].as_str() == Some(name)).and_then(|a| a["id"].as_u64()).map(|x| x as u32)
 }
 
 pub fn arch(dir: &Path) -> Option<(Arch, String)> {

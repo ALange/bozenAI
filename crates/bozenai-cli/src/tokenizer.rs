@@ -13,6 +13,10 @@ pub struct Tokenizer {
     byte_dec: HashMap<char, u8>,
     /// `\p{L}\p{M}` in the letter class (qwen4_exp) or plain `\p{L}` (qwen3_5: no combining marks).
     marks: bool,
+    /// o200k-style pre-tokenizer (1-3 digit numbers, case-aware words): Inkling 2
+    o200k: bool,
+    /// `ignore_merges`: a piece that is itself a vocabulary entry is emitted whole (no merge walk)
+    ignore_merges: bool,
 }
 
 fn bytes_to_unicode() -> ([char; 256], HashMap<char, u8>) {
@@ -91,6 +95,88 @@ pub fn pretokenize(s: &str, marks: bool) -> Vec<&str> {
     out
 }
 
+/// o200k-style split (Inkling 2's `tokenizer.json`):
+///   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+/// | [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+/// | \p{N}{1,3} | ` ?[^\s\p{L}\p{N}]+[\r\n/]*` | \s*[\r\n]+ | \s+(?!\S) | \s+
+/// Classes from std: "upper-ish" = letter that is not lowercase (Lu Lt Lm Lo) or a mark, "lower-ish" = letter that is
+/// not uppercase (Ll Lm Lo) or a mark.
+pub fn pretokenize_o200k(s: &str) -> Vec<&str> {
+    let ch: Vec<(usize, char)> = s.char_indices().collect();
+    let n = ch.len();
+    let end = |i: usize| if i < n { ch[i].0 } else { s.len() };
+    let up = |c: char| (is_letter(c) && !c.is_lowercase()) || is_mark(c);
+    let lo = |c: char| (is_letter(c) && !c.is_uppercase()) || is_mark(c);
+    let pre = |c: char| !is_nl(c) && !is_letter(c) && !is_num(c);
+    // optional contraction after a letter run
+    let contraction = |k: usize| -> usize {
+        if k < n && ch[k].1 == '\'' {
+            let l = |j: usize| ch.get(j).map(|x| x.1.to_ascii_lowercase());
+            match (l(k + 1), l(k + 2)) {
+                (Some('r'), Some('e')) | (Some('v'), Some('e')) | (Some('l'), Some('l')) => return k + 3,
+                (Some('s' | 't' | 'm' | 'd'), _) => return k + 2,
+                _ => {}
+            }
+        }
+        k
+    };
+    // alternative 1 from `j` (after the optional prefix): upper* lower+ with backtracking -> end index
+    let alt1 = |j: usize| -> Option<usize> {
+        let mut u = j; while u < n && up(ch[u].1) { u += 1; }
+        let mut v = u;
+        loop {
+            if v < n && lo(ch[v].1) { let mut k = v; while k < n && lo(ch[k].1) { k += 1; } return Some(k); }
+            if v == j { return None; }
+            v -= 1;
+            if !lo(ch[v].1) { // this char can only be upper: keep backtracking
+                continue;
+            }
+            let k = v + 1; // lower+ = this single char (the next one is neither class, or we would have matched)
+            let mut k2 = k; while k2 < n && lo(ch[k2].1) { k2 += 1; }
+            return Some(k2);
+        }
+    };
+    let alt2 = |j: usize| -> Option<usize> {
+        let mut u = j; while u < n && up(ch[u].1) { u += 1; }
+        if u == j { return None; }
+        while u < n && lo(ch[u].1) { u += 1; }
+        Some(u)
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let c = ch[i].1;
+        // 1 / 2: letters with an optional one-char prefix (prefix tried first, then without)
+        let mut hit = None;
+        for alt in 0..2 {
+            for &j in if pre(c) && i + 1 < n { &[1usize, 0][..] } else { &[0usize][..] } {
+                let r = if alt == 0 { alt1(i + j) } else { alt2(i + j) };
+                if let Some(k) = r { hit = Some(contraction(k)); break; }
+            }
+            if hit.is_some() { break; }
+        }
+        if let Some(k) = hit { out.push(&s[ch[i].0..end(k)]); i = k; continue; }
+        // 3. up to three digits
+        if is_num(c) { let mut k = i; while k < n && k < i + 3 && is_num(ch[k].1) { k += 1; } out.push(&s[ch[i].0..end(k)]); i = k; continue; }
+        // 4. optional space + symbols (marks count as symbols here) + trailing \r \n /
+        {
+            let mut k = i; if c == ' ' { k += 1; }
+            let st = k;
+            while k < n && !ch[k].1.is_whitespace() && !is_letter(ch[k].1) && !is_num(ch[k].1) { k += 1; }
+            if k > st { while k < n && (is_nl(ch[k].1) || ch[k].1 == '/') { k += 1; } out.push(&s[ch[i].0..end(k)]); i = k; continue; }
+        }
+        if c.is_whitespace() {
+            let mut k = i; while k < n && ch[k].1.is_whitespace() { k += 1; }
+            if let Some(last_nl) = (i..k).rev().find(|&x| is_nl(ch[x].1)) { out.push(&s[ch[i].0..end(last_nl + 1)]); i = last_nl + 1; continue; }
+            if k == n { out.push(&s[ch[i].0..end(k)]); i = k; continue; }
+            if k - i >= 2 { out.push(&s[ch[i].0..end(k - 1)]); i = k - 1; continue; }
+            out.push(&s[ch[i].0..end(k)]); i = k; continue;
+        }
+        out.push(&s[ch[i].0..end(i + 1)]); i += 1;
+    }
+    out
+}
+
 impl Tokenizer {
     pub fn load(dir: &Path) -> Result<Self, String> {
         let j: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("tokenizer.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -111,10 +197,16 @@ impl Tokenizer {
         }
         let (byte_enc, byte_dec) = bytes_to_unicode();
         let marks = !matches!(crate::config::arch(dir), Some((crate::config::Arch::Qwen35, _)));
-        Ok(Self { vocab, id_to_tok, merges, added, byte_enc, byte_dec, marks })
+        let o200k = j["pre_tokenizer"].to_string().contains("\\\\p{N}{1,3}");
+        let ignore_merges = m["ignore_merges"].as_bool().unwrap_or(false);
+        Ok(Self { vocab, id_to_tok, merges, added, byte_enc, byte_dec, marks, o200k, ignore_merges })
     }
 
     fn bpe(&self, piece: &str, out: &mut Vec<u32>) {
+        if self.ignore_merges {
+            let enc: String = piece.bytes().map(|b| self.byte_enc[b as usize]).collect();
+            if let Some(&id) = self.vocab.get(&enc) { out.push(id); return; }
+        }
         let mut syms: Vec<u32> = piece.bytes().map(|b| self.vocab[&self.byte_enc[b as usize].to_string()]).collect();
         loop {
             let mut best: Option<(u32, usize, u32)> = None;
@@ -133,7 +225,8 @@ impl Tokenizer {
             // earliest added-token occurrence
             let hit = self.added.iter().filter_map(|(t, id)| rest.find(t.as_str()).map(|p| (p, t.len(), *id))).min_by_key(|h| (h.0, std::cmp::Reverse(h.1)));
             let (chunk, tok, next) = match hit { Some((p, l, id)) => (&rest[..p], Some(id), &rest[p + l..]), None => (rest, None, "") };
-            for piece in pretokenize(chunk, self.marks) { self.bpe(piece, &mut out); }
+            let pieces = if self.o200k { pretokenize_o200k(chunk) } else { pretokenize(chunk, self.marks) };
+            for piece in pieces { self.bpe(piece, &mut out); }
             if let Some(id) = tok { out.push(id); }
             rest = next;
         }
@@ -150,12 +243,26 @@ impl Tokenizer {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Effort { Xhigh, Medium, Low }
+pub enum Effort { Xhigh, High, Medium, Low }
+
+impl Effort {
+    /// A request's `reasoning_effort`: (thinking, effort). `none` turns thinking off.
+    pub fn parse(v: &str) -> Option<(bool, Effort)> {
+        Some(match v.trim() {
+            "none" => (false, Effort::Low),
+            "minimal" | "low" => (true, Effort::Low),
+            "medium" => (true, Effort::Medium),
+            "high" => (true, Effort::High),
+            "xhigh" | "max" => (true, Effort::Xhigh),
+            _ => return None,
+        })
+    }
+}
 
 /// Qwen3.8 chat template (text-only subset): optional system message, user/assistant turns, thinking mode.
 pub fn chat_prompt(messages: &[(&str, &str)], thinking: bool, effort: Effort) -> String {
     let instr = if !thinking { "" } else { match effort {
-        Effort::Xhigh => "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.",
+        Effort::Xhigh | Effort::High => "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.",
         Effort::Low => "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.",
         Effort::Medium => "" } };
     let mut s = String::new();

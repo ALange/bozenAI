@@ -14,7 +14,10 @@ struct Entry { tokens: Vec<u32>, next: u32, kv: Vec<LayerKv>, mtp: LayerKv, mtp_
 pub struct PrefixCache { entries: Vec<Entry>, tick: u64, budget: usize }
 static CACHE: Mutex<Option<PrefixCache>> = Mutex::new(None);
 
-pub fn enable(budget_gb: f64) { *CACHE.lock().unwrap() = Some(PrefixCache { entries: vec![], tick: 0, budget: (budget_gb * 1e9) as usize }); }
+pub fn enable(budget_gb: f64) {
+    *CACHE.lock().unwrap() = Some(PrefixCache { entries: vec![], tick: 0, budget: (budget_gb * 1e9) as usize });
+    crate::prefix::publish(0, 0, (budget_gb * 1e9) as usize);
+}
 pub fn disable() { *CACHE.lock().unwrap() = None; }
 pub fn enabled() -> bool { CACHE.lock().unwrap().is_some() }
 
@@ -110,4 +113,5 @@ pub fn insert(key: &[u32], next: u32, st: &SeqState, mtp: MtpKv, mut snaps: Vec<
         let i = pc.entries.iter().enumerate().min_by_key(|(_, e)| e.used).map(|(i, _)| i).unwrap();
         pc.entries.remove(i);
     }
+    crate::prefix::publish(pc.entries.len(), pc.entries.iter().map(size).sum(), pc.budget);
 }

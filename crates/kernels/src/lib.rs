@@ -13,6 +13,7 @@ pub mod qwen4_exp;
 pub mod qwen4_exp_vision;
 pub mod qwen35;
 pub mod qwen35_vision;
+pub mod inkling2_vision;
 
 /// A tensor view: buffer + byte offset.
 #[derive(Clone, Copy)]

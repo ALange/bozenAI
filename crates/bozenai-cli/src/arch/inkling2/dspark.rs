@@ -210,6 +210,10 @@ impl<'a> DSpark<'a> {
     }
 
     pub fn reset(&mut self) { self.fed = 0; }
+    /// The context ring (per layer K then V) and the Markov head's newest context row: the prefix cache's copy of it.
+    pub fn ring(&self) -> (Vec<Buffer>, Buffer) {
+        (self.ring_k.iter().chain(self.ring_v.iter()).cloned().collect(), self.rowsf.clone())
+    }
 
     /// Write rows [0, n) of the target's last forward (taps + final norm) as context positions fed .. fed + n.
     /// (rows row0 .. row0 + n of the last forward; n <= MAX_ROWS per call.)

@@ -24,6 +24,7 @@ const MAX_BODY: usize = 64 << 20;
 pub struct Job {
     pub msgs: Vec<(String, String)>,
     pub think: bool,
+    pub effort: tokenizer::Effort,
     pub max_tokens: usize,
     pub sampling: Option<engine::Sampling>,
     /// preprocessed images, in prompt order (their placeholders are already in `msgs`)
@@ -35,7 +36,7 @@ pub struct Job {
 
 pub enum Event {
     /// prompt accepted: token count, and whether the rendered prompt already opened a reasoning block
-    Started { prompt_tokens: usize, open: bool },
+    Started { prompt_tokens: usize, open: bool, chan: bool },
     Token(u32),
     Done(engine::GenStats),
     Error(&'static str, String),
@@ -53,6 +54,8 @@ struct Shared {
     format: reasoning::Format,
     /// image preprocessing of this model (None: text-only model)
     vcfg: Option<crate::vision::VisionCfg>,
+    /// the chat template renders tool declarations / calls / results (Inkling 2)
+    tools_ok: bool,
 }
 
 pub fn serve(a: &[String]) -> Result<(), String> {
@@ -84,7 +87,8 @@ pub fn serve(a: &[String]) -> Result<(), String> {
     let (tx, rx) = mpsc::channel::<Job>();
     let vcfg = engine.image_token().map(|_| crate::vision::VisionCfg::load(&model));
     if vcfg.is_some() { eprintln!("vision: image inputs accepted (image_url data URIs; the vision tower loads on the first image)"); }
-    let shared = Arc::new(Shared { tx, tk: tk.clone(), mname, def_max_tokens, def_temp, def_top_p, def_top_k, thinking, format, vcfg });
+    let tools_ok = matches!(config::arch(&model), Some((config::Arch::Inkling2, _)));
+    let shared = Arc::new(Shared { tx, tk: tk.clone(), mname, def_max_tokens, def_temp, def_top_p, def_top_k, thinking, format, vcfg, tools_ok });
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let Ok(s) = conn else { continue };
@@ -134,14 +138,15 @@ fn batch_loop(engine: &mut dyn engine::Engine, tk: &tokenizer::Tokenizer, ctx: u
                 metrics::failed(&job.id); continue;
             }
             let refs: Vec<(&str, &str)> = job.msgs.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect();
-            let prompt = engine.render(&refs, job.think, tokenizer::Effort::Xhigh);
+            let prompt = engine.render(&refs, job.think, job.effort);
             let open = reasoning::prompt_opens_thinking(&prompt);
+            let chan = reasoning::prompt_uses_channels(&prompt);
             let ids = tk.encode(&prompt);
             if ids.len() + job.max_tokens + 64 > ctx {
                 let _ = job.reply.send(Event::Error("400 Bad Request", format!("prompt of {} tokens plus max_tokens exceeds the per-slot context of {ctx}", ids.len())));
                 metrics::failed(&job.id); continue;
             }
-            let _ = job.reply.send(Event::Started { prompt_tokens: ids.len(), open });
+            let _ = job.reply.send(Event::Started { prompt_tokens: ids.len(), open, chan });
             let started = Instant::now();
             metrics::begin(&job.id, ids.len(), job.max_tokens, started.duration_since(job.arrived).as_secs_f64());
             engine::LAST_CACHED.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -179,8 +184,10 @@ fn batch_loop(engine: &mut dyn engine::Engine, tk: &tokenizer::Tokenizer, ctx: u
 
 fn run_job(engine: &mut dyn engine::Engine, tk: &tokenizer::Tokenizer, ctx: usize, mut job: Job) {
     let refs: Vec<(&str, &str)> = job.msgs.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect();
-    let prompt = engine.render(&refs, job.think, tokenizer::Effort::Xhigh);
+    let prompt = engine.render(&refs, job.think, job.effort);
+    if let Ok(path) = std::env::var("BOZEN_DUMP_PROMPT") { std::fs::write(path, &prompt).ok(); }   // dev: the rendered prompt
     let open = reasoning::prompt_opens_thinking(&prompt);
+    let chan = reasoning::prompt_uses_channels(&prompt);
     let mut ids = tk.encode(&prompt);
     if !job.images.is_empty() {
         let pad = engine.image_token().unwrap_or(u32::MAX);
@@ -194,7 +201,7 @@ fn run_job(engine: &mut dyn engine::Engine, tk: &tokenizer::Tokenizer, ctx: usiz
         metrics::failed(&job.id);
         return;
     }
-    let _ = job.reply.send(Event::Started { prompt_tokens: ids.len(), open });
+    let _ = job.reply.send(Event::Started { prompt_tokens: ids.len(), open, chan });
     let started = Instant::now();
     metrics::begin(&job.id, ids.len(), job.max_tokens, started.duration_since(job.arrived).as_secs_f64());
     engine::LAST_CACHED.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -273,8 +280,30 @@ fn chat(mut s: TcpStream, sh: &Shared, body: &str) {
     let Ok(req) = serde_json::from_str::<serde_json::Value>(body) else { reply(&mut s, "400 Bad Request", "application/json", &err_json("invalid JSON")); return };
     let mut msgs: Vec<(String, String)> = Vec::new();
     let mut images: Vec<crate::vision::VImage> = Vec::new();
-    for mm in req["messages"].as_array().cloned().unwrap_or_default() {
-        let role = match mm["role"].as_str().unwrap_or("user") { "developer" => "system", r => r }.to_string();
+    use crate::arch::inkling2::{CALL, REASON, SEP, TOOLS_ROLE};
+    // tool declarations (OpenAI `tools`): {description, name, parameters, type} with sorted keys, compact
+    if let Some(tools) = req["tools"].as_array().filter(|t| !t.is_empty()) {
+        if !sh.tools_ok { reply(&mut s, "400 Bad Request", "application/json", &err_json("tool calling is not supported for this model")); return; }
+        let specs: Vec<serde_json::Value> = tools.iter().map(|t| {
+            let f = if t["function"].is_object() { &t["function"] } else { t };
+            serde_json::json!({"description": f["description"].as_str().unwrap_or(""), "name": f["name"].as_str().unwrap_or(""),
+                               "parameters": if f["parameters"].is_object() { f["parameters"].clone() } else { serde_json::json!({}) },
+                               "type": t["type"].as_str().unwrap_or("function")})
+        }).collect();
+        msgs.push((TOOLS_ROLE.into(), serde_json::to_string(&specs).unwrap()));
+    }
+    let all_msgs = req["messages"].as_array().cloned().unwrap_or_default();
+    for mm in all_msgs.iter().cloned() {
+        let mut role = match mm["role"].as_str().unwrap_or("user") { "developer" => "system", r => r }.to_string();
+        if role == "tool" && sh.tools_ok {
+            // the tool's name: the message's own, or the assistant call it answers
+            let name = mm["name"].as_str().map(str::to_string).or_else(|| {
+                let id = mm["tool_call_id"].as_str()?;
+                all_msgs.iter().filter_map(|m| m["tool_calls"].as_array()).flatten()
+                    .find(|tc| tc["id"].as_str() == Some(id)).and_then(|tc| tc["function"]["name"].as_str()).map(str::to_string)
+            });
+            if let Some(n) = name { role = format!("tool:{n}"); }
+        }
         let content = match &mm["content"] {
             serde_json::Value::String(t) => t.clone(),
             serde_json::Value::Array(parts) => {
@@ -293,7 +322,7 @@ fn chat(mut s: TcpStream, sh: &Shared, body: &str) {
                     let Some(vcfg) = sh.vcfg.as_ref() else { reply(&mut s, "400 Bad Request", "application/json", &err_json("this model does not accept images")); return };
                     if role == "system" { reply(&mut s, "400 Bad Request", "application/json", &err_json("images are not allowed in system messages")); return; }
                     match bytes.and_then(|b| crate::vision::preprocess(&b, vcfg)) {
-                        Ok(im) => { images.push(im); c.push_str(crate::vision::QWEN_IMAGE_TEXT); }
+                        Ok(im) => { images.push(im); c.push_str(vcfg.image_text()); }
                         Err(e) => { reply(&mut s, "400 Bad Request", "application/json", &err_json(&e)); return; }
                     }
                 }
@@ -301,6 +330,22 @@ fn chat(mut s: TcpStream, sh: &Shared, body: &str) {
             }
             _ => String::new(),
         };
+        let mut content = content;
+        if role == "assistant" && sh.tools_ok {
+            // prior assistant turns: reasoning first, then the text, then the calls (the template's order)
+            if let Some(r) = mm["reasoning_content"].as_str().filter(|r| !r.is_empty()) { content = format!("{REASON}{r}{REASON}{content}"); }
+            for tc in mm["tool_calls"].as_array().cloned().unwrap_or_default() {
+                let f = &tc["function"];
+                let name = f["name"].as_str().unwrap_or("");
+                let args = match &f["arguments"] {
+                    serde_json::Value::String(a) => match serde_json::from_str::<serde_json::Value>(a) { Ok(v) if v.is_object() => v, _ => {
+                        reply(&mut s, "400 Bad Request", "application/json", &err_json("tool call arguments must be a JSON object")); return; } },
+                    v if v.is_object() => v.clone(),
+                    _ => serde_json::json!({}),
+                };
+                content.push(CALL); content.push_str(name); content.push(SEP); content.push_str(&serde_json::to_string(&args).unwrap()); content.push(CALL);
+            }
+        }
         msgs.push((role, content));
     }
     if msgs.is_empty() { reply(&mut s, "400 Bad Request", "application/json", &err_json("messages required")); return; }
@@ -311,16 +356,24 @@ fn chat(mut s: TcpStream, sh: &Shared, body: &str) {
     let top_k = req["top_k"].as_u64().map(|x| x as u32).unwrap_or(sh.def_top_k);
     let seed = req["seed"].as_u64().map(|x| x as u32).unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(1));
     let sampling = if temp > 0.0 && top_k != 1 { Some((temp, top_p.clamp(0.0, 1.0), if top_k == 0 { 64 } else { top_k.min(64) }, seed)) } else { None };
-    let think = req["chat_template_kwargs"]["enable_thinking"].as_bool().or(req["enable_thinking"].as_bool()).unwrap_or(sh.thinking);
+    let mut think = req["chat_template_kwargs"]["enable_thinking"].as_bool().or(req["enable_thinking"].as_bool()).unwrap_or(sh.thinking);
+    // reasoning_effort (OpenAI style, or in chat_template_kwargs): none / minimal / low / medium / high / xhigh / max
+    let mut effort = tokenizer::Effort::Xhigh;
+    if let Some(v) = req["reasoning_effort"].as_str().or(req["chat_template_kwargs"]["reasoning_effort"].as_str()) {
+        match tokenizer::Effort::parse(v) {
+            Some((t, e)) => { think = t; effort = e; }
+            None => { reply(&mut s, "400 Bad Request", "application/json", &err_json(&format!("unknown reasoning_effort {v:?}"))); return; }
+        }
+    }
     let id = format!("chatcmpl-{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let (rtx, rrx) = mpsc::channel::<Event>();
     metrics::queued();
-    if sh.tx.send(Job { msgs, think, max_tokens, sampling, images, arrived: Instant::now(), id: id.clone(), reply: rtx }).is_err() {
+    if sh.tx.send(Job { msgs, think, effort, max_tokens, sampling, images, arrived: Instant::now(), id: id.clone(), reply: rtx }).is_err() {
         reply(&mut s, "503 Service Unavailable", "application/json", &err_json("engine stopped")); return;
     }
-    let (prompt_tokens, open) = match rrx.recv() {
-        Ok(Event::Started { prompt_tokens, open }) => (prompt_tokens, open),
+    let (prompt_tokens, open, chan) = match rrx.recv() {
+        Ok(Event::Started { prompt_tokens, open, chan }) => (prompt_tokens, open, chan),
         Ok(Event::Error(code, m)) => { reply(&mut s, code, "application/json", &err_json(&m)); return; }
         _ => { reply(&mut s, "500 Internal Server Error", "application/json", &err_json("engine error")); return; }
     };
@@ -332,10 +385,11 @@ fn chat(mut s: TcpStream, sh: &Shared, body: &str) {
             && write!(s, "data: {}\n\n", chunk(serde_json::json!({"role": "assistant", "content": ""}), serde_json::Value::Null)).is_ok();
     }
     let mut utf8 = tokenizer::Utf8Stream::default();
-    let mut splitter = reasoning::ThinkSplit::new(open);
+    let inline = sh.format == reasoning::Format::Inline;
+    let mut splitter = reasoning::Splitter::new(open, chan, inline);
+    let open = open || chan;
     let mut text = String::new();
     let mut thought = String::new();
-    let inline = sh.format == reasoning::Format::Inline;
     let mut emit = |reason: bool, piece: &str| {
         if stream {
             if !alive { return; }
@@ -343,15 +397,16 @@ fn chat(mut s: TcpStream, sh: &Shared, body: &str) {
             alive = write!(s, "data: {}\n\n", chunk(delta, serde_json::Value::Null)).is_ok() && s.flush().is_ok();
         } else if reason { thought.push_str(piece); } else { text.push_str(piece); }
     };
-    if inline && open { emit(false, "<think>\n"); }
+    if inline && open && !chan { emit(false, "<think>\n"); }
     let stats = loop {
         match rrx.recv() {
             Ok(Event::Token(tid)) => {
                 let bytes = sh.tk.token_bytes(tid);
                 splitter.token(bytes.len());
                 utf8.push(&bytes, |piece| {
-                    if inline { emit(false, piece); }
-                    splitter.push(piece, |r, t| { if !inline { emit(r, t); } });
+                    // Qwen inline: the raw text already carries <think>; Inkling: the splitter strips markers
+                    if inline && !chan { emit(false, piece); }
+                    splitter.push(piece, |r, t| { if !inline || chan { emit(r, t); } });
                 });
             }
             Ok(Event::Done(st)) => break st,
@@ -360,16 +415,33 @@ fn chat(mut s: TcpStream, sh: &Shared, body: &str) {
         }
     };
     let n = stats.n;
-    let fin = if n >= max_tokens { "length" } else { "stop" };
-    splitter.finish(fin == "length", |r, t| { if !inline { emit(r, t); } });
+    let mut fin = if n >= max_tokens { "length" } else { "stop" };
+    splitter.finish(fin == "length", |r, t| { if !inline || chan { emit(r, t); } });
+    // tool calls (Inkling channels): payload {"name":..,"args":{..}} -> OpenAI function calls, arguments as a JSON string
+    let calls: Vec<serde_json::Value> = splitter.tool_calls().iter().enumerate().map(|(i, (hname, payload))| {
+        let v: serde_json::Value = serde_json::from_str(payload).unwrap_or(serde_json::Value::Null);
+        let name = v["name"].as_str().map(str::to_string).unwrap_or_else(|| hname.clone());
+        let args = if v["args"].is_object() { serde_json::to_string(&v["args"]).unwrap() } else { payload.clone() };
+        serde_json::json!({"index": i, "id": format!("call_{}_{i}", &id[id.len().saturating_sub(12)..]), "type": "function", "function": {"name": name, "arguments": args}})
+    }).collect();
+    if !calls.is_empty() {
+        fin = "tool_calls";
+        if stream && alive {
+            alive = write!(s, "data: {}\n\n", chunk(serde_json::json!({"tool_calls": calls}), serde_json::Value::Null)).is_ok() && s.flush().is_ok();
+        }
+    }
     let usage = serde_json::json!({"prompt_tokens": prompt_tokens, "completion_tokens": n, "total_tokens": prompt_tokens + n,
-        "completion_tokens_details": {"reasoning_tokens": splitter.reasoning_tokens}});
+        "completion_tokens_details": {"reasoning_tokens": splitter.reasoning_tokens()}});
     if stream {
         let mut last = chunk(serde_json::json!({}), serde_json::json!(fin));
         last["usage"] = usage;
         let _ = write!(s, "data: {}\n\ndata: [DONE]\n\n", last);
     } else {
         let mut message = serde_json::json!({"role": "assistant", "content": text});
+        if !calls.is_empty() {
+            message["tool_calls"] = serde_json::Value::Array(calls.iter().map(|c| { let mut c = c.clone(); c.as_object_mut().unwrap().remove("index"); c }).collect());
+            if message["content"].as_str() == Some("") { message["content"] = serde_json::Value::Null; }
+        }
         if !inline && open { message["reasoning_content"] = thought.into(); }
         let body = serde_json::json!({"id": id, "object": "chat.completion", "created": created, "model": mname,
             "choices": [{"index": 0, "message": message, "finish_reason": fin}], "usage": usage});

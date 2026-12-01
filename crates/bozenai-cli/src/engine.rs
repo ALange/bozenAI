@@ -353,11 +353,67 @@ struct Inkling {
     dev: Device,
     /// DSpark drafter (`mtp.safetensors`; greedy requests speculate, BOZEN_NO_SPEC=1 disables)
     ds: Option<inkling2::dspark::DSpark<'static>>,
+    store: &'static crate::Store,
+    /// image placeholder id (checkpoints with a vision tower), the tower (loaded on the first image), feature cache
+    image_token: Option<u32>,
+    vit: Option<inkling2::vit::Vit>,
+    feat_cache: Vec<(u64, metal_rt::Buffer, usize)>,
+    /// prompt-prefix cache requested (chat / serve, after the warm-up): enabled at the next generation
+    prefix_on: std::cell::Cell<bool>,
 }
 
 impl Engine for Inkling {
     fn render(&self, msgs: &[(&str, &str)], thinking: bool, effort: tokenizer::Effort) -> String {
         inkling2::chat_prompt(msgs, thinking, effort)
+    }
+    fn image_token(&self) -> Option<u32> { self.image_token }
+    fn enable_prefix(&self) { self.prefix_on.set(true); }
+    /// Encode the images (feature cache by content hash), then generate with their rows placed at the prompt's image
+    /// placeholders (after the embedding norm, per prefill chunk).
+    fn generate_vision(&mut self, req: GenReq<'_>, images: &[crate::vision::VImage], emit: &mut dyn FnMut(u32)) -> Result<GenStats, String> {
+        let pad = self.image_token.ok_or("this model does not accept images")?;
+        let t0 = std::time::Instant::now();
+        if self.vit.is_none() {
+            let vit = inkling2::vit::Vit::load(&self.store.ck, &self.dev)?;
+            if vit.out_hidden != inkling2::H { return Err(format!("vision tower outputs {} features, the model expects {}", vit.out_hidden, inkling2::H)); }
+            self.vit = Some(vit);
+        }
+        let total: usize = images.iter().map(|i| i.n_tokens).sum();
+        let positions: Vec<u32> = req.ids.iter().enumerate().filter(|(_, t)| **t == pad).map(|(i, _)| i as u32).collect();
+        if positions.len() != total { return Err(format!("{} image placeholders for {total} image tokens", positions.len())); }
+        let row = inkling2::H * 2;
+        let feat = self.dev.alloc((total * row).max(16))?;
+        let mut off = 0usize;
+        for im in images {
+            let n = im.n_tokens * row;
+            let cached = self.feat_cache.iter().position(|(h, _, len)| *h == im.hash && *len == n);
+            let src = match cached {
+                Some(i) => { let e = self.feat_cache.remove(i); self.feat_cache.push(e); self.feat_cache.last().unwrap().1.clone() }
+                None => {
+                    let b = self.dev.alloc(n)?;
+                    self.vit.as_mut().unwrap().forward(&self.dev, im, &b, None)?;
+                    self.feat_cache.push((im.hash, b.clone(), n));
+                    if self.feat_cache.len() > 8 { self.feat_cache.remove(0); }
+                    b
+                }
+            };
+            unsafe { std::ptr::copy_nonoverlapping(metal_rt::contents_ptr(&src), metal_rt::contents_ptr(&feat).add(off), n) };
+            off += n;
+        }
+        let enc = t0.elapsed().as_secs_f64();
+        // prefix-cache key: image placeholders keyed by image content; boundary after the last image message
+        let mut key = req.ids.to_vec();
+        let mut at = 0usize;
+        for im in images { for _ in 0..im.n_tokens { key[positions[at] as usize] = 0x8000_0000 | ((im.hash as u32) & 0x7fff_ffff); at += 1; } }
+        let last = *positions.last().unwrap_or(&0) as usize;
+        self.state.key = Some(key);
+        self.state.boundary = (last + 2 < req.ids.len()).then_some(last + 2);
+        self.state.vis = Some((feat, positions));
+        let r = self.generate(req, emit);
+        self.state.vis = None; self.state.key = None; self.state.boundary = None;
+        let mut st = r?;
+        st.prefill += enc;
+        Ok(st)
     }
     /// A short warm-up (pipelines for 1-row decode and full 16-row prefill chunks); the long-prompt pass of the default
     /// warm-up only exercises paths this architecture does not have.
@@ -369,6 +425,7 @@ impl Engine for Inkling {
         Ok(())
     }
     fn generate(&mut self, req: GenReq<'_>, emit: &mut dyn FnMut(u32)) -> Result<GenStats, String> {
+        if self.prefix_on.get() && !self.state.prefix.enabled { self.state.prefix.enable(); }
         let mut sampler = match req.sampling {
             Some((temp, top_p, top_k, seed)) => Sampler { temp, top_k: top_k as usize, top_p, rng: (seed as u64) | 1 },
             None => Sampler { temp: 0.0, top_k: 1, top_p: 1.0, rng: 1 },
@@ -448,7 +505,8 @@ pub fn load_for_generate(path: &Path, dev: &Device, ctx: usize, plain: Option<Sa
             let ds = if std::env::var("BOZEN_NO_SPEC").is_err() && inkling2::dspark::DSpark::available(store) {
                 Some(inkling2::dspark::DSpark::load(store, &model, &mut kernels, dev)?)
             } else { None };
-            Ok(Box::new(Inkling { model, kernels, scratch, state, dev: dev.clone(), ds }))
+            let image_token = if inkling2::vit::Vit::available(&store.ck) { config::vision(path) } else { None };
+            Ok(Box::new(Inkling { model, kernels, scratch, state, dev: dev.clone(), ds, store, image_token, vit: None, feat_cache: Vec::new(), prefix_on: std::cell::Cell::new(false) }))
         }
         _ => match config::arch(path) {
             Some((a, mt)) => Err(format!("{}: {mt}: {} — no engine for it", path.display(), a.label())),

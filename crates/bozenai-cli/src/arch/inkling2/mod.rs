@@ -7,6 +7,8 @@
 //! The first version decodes one token per forward pass (no chunked prefill): the buffers below are one row wide, and
 //! prefill just runs the decode path over the prompt. Correctness first; a chunked prefill is the speed follow-up.
 pub mod dspark;
+pub mod vit;
+pub mod prefix;
 
 use crate::engine::GenStats;
 use crate::{Sampler, Store};
@@ -214,7 +216,11 @@ pub struct Visit { pub kc: Buffer, pub vc: Buffer, pub conv: Buffer, pub len: us
                    /// conv state after each row of the last multi-row call ([MAX_ROWS][CONV_LEN]; rollback of rejected drafts)
                    pub snap: Buffer }
 
-pub struct State { pub visits: Vec<Visit>, pub cap: usize }
+pub struct State { pub visits: Vec<Visit>, pub cap: usize,
+    /// image features of the current prompt: ([n][H] bf16 rows, absolute position of each row's image token)
+    pub vis: Option<(Buffer, Vec<u32>)>,
+    /// prompt-prefix cache; the current prompt's cache key (image placeholders keyed by content) and boundary to store
+    pub prefix: prefix::PrefixCache, pub key: Option<Vec<u32>>, pub boundary: Option<usize> }
 
 /// Conv-window byte offsets inside a visit's conv buffer (k, v, attn, mlp; each `kernel - 1` rows).
 const CONV_OFF: [usize; 4] = [0, 3 * 1024 * 4, 2 * 3 * 1024 * 4, 2 * 3 * 1024 * 4 + 3 * H * 4];
@@ -226,7 +232,7 @@ impl State {
             Ok(Visit { kc: dev.alloc(cap * 1024 * 2)?, vc: dev.alloc(cap * 1024 * 2)?, conv: dev.alloc(CONV_LEN)?, len: 0,
                        snap: dev.alloc(ik::MAX_ROWS * CONV_LEN)? })
         }).collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { visits, cap })
+        Ok(Self { visits, cap, vis: None, prefix: prefix::PrefixCache::default(), key: None, boundary: None })
     }
     /// Keep only the first `keep` rows of the last `t`-row forward: KV lengths and conv states (from the snapshots).
     pub fn rollback(&mut self, k: &mut Kernels, t: usize, keep: usize) -> Result<(), String> {
@@ -477,6 +483,17 @@ impl<'a> Model<'a> {
         let p = k.begin()?;
         k.embed8(&p, &self.embed, v(&sc.ids), v(&sc.res), t)?;
         k.rmsnorm(&p, v(&sc.res), self.embed_norm, v(&sc.x), H, t, EPS)?;
+        if let Some((feat, positions)) = &st.vis {
+            // image tokens of this chunk: their rows (after the embedding norm, as the reference) become the features
+            let pos0 = st.visits[0].len as u32;
+            let (mut fidx, mut rows) = (Vec::new(), Vec::new());
+            for (i, &ps) in positions.iter().enumerate() { if ps >= pos0 && ps < pos0 + t as u32 { fidx.push(i as u32); rows.push(ps - pos0); } }
+            if !fidx.is_empty() {
+                let fb = k.dev.buffer_from_bytes(unsafe { std::slice::from_raw_parts(fidx.as_ptr() as *const u8, fidx.len() * 4) })?;
+                let rb = k.dev.buffer_from_bytes(unsafe { std::slice::from_raw_parts(rows.as_ptr() as *const u8, rows.len() * 4) })?;
+                k.scatter_rows(&p, v(feat), v(&fb), v(&rb), v(&sc.x), fidx.len())?;
+            }
+        }
         let (mut nblocks, mut prelude_len, mut saved, mut pass_start) = (0usize, 0usize, false, None::<usize>);
         for (visit, &idx) in schedule().iter().enumerate() {
             if idx == LOOP_CORE.0 {
@@ -740,6 +757,52 @@ impl<'a> Model<'a> {
     }
 }
 
+/// Prompt prefill shared by both generation loops: restores the longest cached prefix, prefills the rest in chunks
+/// (one chunk ends at the cache boundary, where the state is stored), and projects the draft context for the newest
+/// positions (of the prompt, and of the boundary, so a stored ring serves any later prompt). Returns the last chunk's rows.
+fn prefill<'a>(model: &Model<'a>, mut ds: Option<&mut dspark::DSpark<'a>>, k: &mut Kernels, sc: &Scratch, st: &mut State, ids: &[u32], picks: bool) -> Result<usize, String> {
+    let n = ids.len();
+    let key: Vec<u32> = st.key.clone().filter(|kk| kk.len() == n).unwrap_or_else(|| ids.to_vec());
+    let bnd = st.boundary.or_else(|| { let b = ((n - 1) / 2048) * 2048; (b >= 2048).then_some(b) }).filter(|&b| b > 0 && b < n);
+    let mut start = 0;
+    let mut cache = std::mem::take(&mut st.prefix);
+    if let Some(i) = cache.lookup(&key) {
+        let b = cache.boundary(i);
+        let ring = ds.as_ref().map(|d| d.ring());
+        cache.restore(i, st, ring.as_ref().map(|(r, w)| (&r[..], w)));
+        if let Some(d) = ds.as_mut() { d.fed = b; }
+        start = b;
+    }
+    crate::engine::LAST_CACHED.store(start, std::sync::atomic::Ordering::Relaxed);
+    let keep_from = n.min(bnd.unwrap_or(n)).saturating_sub(1024);
+    let (mut pos, mut last_rows) = (start, 1usize);
+    let chunk = prefill_chunk();
+    while pos < n {
+        let mut end = (pos + chunk).min(n);
+        if let Some(b) = bnd { if pos < b && end > b { end = b; } }
+        let c = &ids[pos..end];
+        model.forward_rows_ex(k, sc, st, c, picks && end == n)?;
+        if let Some(d) = ds.as_mut() {
+            let first = keep_from.saturating_sub(pos).min(c.len());
+            d.skip(first);
+            if first < c.len() {
+                let p = k.begin()?;
+                let mut r = first;
+                while r < c.len() { let m = (c.len() - r).min(ik::MAX_ROWS); d.context(k, &p, sc, r, m)?; r += m; }
+                p.finish()?;
+            }
+        }
+        last_rows = c.len();
+        if Some(end) == bnd && cache.enabled && !cache.has(&key[..end]) {
+            let ring = ds.as_ref().map(|d| d.ring());
+            cache.insert(&key[..end], st, ring.as_ref().map(|(r, w)| (&r[..], w)));
+        }
+        pos = end;
+    }
+    st.prefix = cache;
+    Ok(last_rows)
+}
+
 /// Prompt chunk rows: BOZEN_INK_CHUNK, default the GEMM prefill chunk.
 fn prefill_chunk() -> usize { std::env::var("BOZEN_INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(ik::PREFILL_ROWS).clamp(1, ik::PREFILL_ROWS) }
 /// Logits row of the last token of a `t`-row forward (big chunks compute the last row only, into row 0).
@@ -752,12 +815,10 @@ pub fn generate(model: &Model<'_>, k: &mut Kernels, sc: &Scratch, st: &mut State
     st.reset();
     let t0 = std::time::Instant::now();
     // prompt in chunks of up to MAX_ROWS rows (one weight pass per chunk); BOZEN_INK_FWD_V1=1 = token by token
-    let chunk = if std::env::var("BOZEN_INK_FWD_V1").is_ok() { 1 } else { prefill_chunk() };
-    let mut last_rows = 1;
-    for c in ids.chunks(chunk) {
-        if chunk == 1 { model.forward(k, sc, st, c[0])?; } else { model.forward_rows(k, sc, st, c)?; }
-        last_rows = c.len();
-    }
+    let last_rows = if std::env::var("BOZEN_INK_FWD_V1").is_ok() {
+        for &t in ids { model.forward(k, sc, st, t)?; }
+        1
+    } else { prefill(model, None, k, sc, st, ids, false)? };
     let prefill = t0.elapsed().as_secs_f64();
     let sample = |k: &mut Kernels, sc: &Scratch, sampler: &mut Sampler, row: usize| -> Result<u32, String> {
         let _ = &k;
@@ -795,22 +856,7 @@ pub fn generate_spec<'a>(model: &Model<'a>, ds: &mut dspark::DSpark<'a>, k: &mut
     st.reset(); ds.reset();
     let t0 = std::time::Instant::now();
     let read = |n: usize| -> Vec<u32> { let p = metal_rt::contents_ptr(&sc.picks) as *const u32; (0..n).map(|i| unsafe { *p.add(i) }).collect() };
-    let chunks: Vec<&[u32]> = ids.chunks(prefill_chunk()).collect();
-    let (mut done, mut last_rows) = (0usize, 1usize);
-    for (ci, c) in chunks.iter().enumerate() {
-        model.forward_rows_ex(k, sc, st, c, ci + 1 == chunks.len())?;
-        // draft context: only the newest window of positions is ever attended (projected in <= MAX_ROWS slices)
-        let keep_from = ids.len().saturating_sub(1024);
-        let first = keep_from.saturating_sub(done).min(c.len());
-        ds.skip(first);
-        if first < c.len() {
-            let p = k.begin()?;
-            let mut r = first;
-            while r < c.len() { let n = (c.len() - r).min(ik::MAX_ROWS); ds.context(k, &p, sc, r, n)?; r += n; }
-            p.finish()?;
-        }
-        done += c.len(); last_rows = c.len();
-    }
+    let last_rows = prefill(model, Some(&mut *ds), k, sc, st, ids, true)?;
     let prefill = t0.elapsed().as_secs_f64();
     if let Ok(path) = std::env::var("BOZEN_INK_DUMP") {   // dev: KV rows / conv states of every visit + last q2 / band after prefill
         let mut out = Vec::new();
@@ -912,25 +958,66 @@ pub fn generate_spec<'a>(model: &Model<'a>, ds: &mut dspark::DSpark<'a>, k: &mut
     Ok(GenStats { n, rounds, prefill, decode: t1.elapsed().as_secs_f64() })
 }
 
-/// The checkpoint's chat template (no tools): role marker + `<|content_text|>`, one thinking-effort system message
-/// before the first non-system message, `<|content_model_end_sampling|>` after every assistant turn.
+/// Structured parts the server encodes into the (role, content) list for this template:
+/// a `("tools", <specs JSON>)` message (tool declarations), `("tool:NAME", ..)` tool results, and inside assistant
+/// content `REASON` .. `REASON` (reasoning_content, first) and `CALL` NAME `SEP` ARGS-JSON `CALL` blocks (tool_calls).
+pub const TOOLS_ROLE: &str = "tools";
+pub const REASON: char = '\u{E002}';
+pub const CALL: char = '\u{E001}';
+pub const SEP: char = '\u{E003}';
+
+/// The checkpoint's chat template (chat_template.jinja): an optional `tool_declare` system block first, one thinking
+/// effort system message before the first non-system message, every part its own message (role marker + channel),
+/// images as `<|content_image|>` messages, assistant reasoning / text / tool calls in that order, and
+/// `<|content_model_end_sampling|>` after every assistant turn.
 pub fn chat_prompt(messages: &[(&str, &str)], thinking: bool, effort: crate::tokenizer::Effort) -> String {
     use crate::tokenizer::Effort;
     // 0 = no thinking (the template's "none"); otherwise the requested effort
-    let mut num = if !thinking { 0.0f32 } else { match effort { Effort::Low => 0.2, Effort::Medium => 0.7, Effort::Xhigh => 0.99 } };
+    let mut num = if !thinking { 0.0f32 } else { match effort { Effort::Low => 0.2, Effort::Medium => 0.7, Effort::High => 0.9, Effort::Xhigh => 0.99 } };
     // BOZEN_INKLING_EFFORT=<n> pins the number (cross-checking against another engine, whose default is 0.9)
     if let Some(v) = std::env::var("BOZEN_INKLING_EFFORT").ok().and_then(|v| v.parse::<f32>().ok()) { num = v; }
     let effort_msg = format!("<|message_system|><|content_text|>Thinking effort level: {num}<|end_message|>");
     let mut out = String::new();
+    for (role, content) in messages {
+        if *role == TOOLS_ROLE { out.push_str("<|message_system|>tool_declare<|content_xml|>"); out.push_str(content); out.push_str("<|end_message|>"); }
+    }
     let mut emitted = false;
     for (role, content) in messages {
-        let token = match *role { "assistant" => "<|message_model|>", "system" => "<|message_system|>", "tool" => "<|message_tool|>", _ => "<|message_user|>" };
-        if *role != "system" && !emitted { out.push_str(&effort_msg); emitted = true; }
-        out.push_str(token);
-        out.push_str("<|content_text|>");
-        out.push_str(content);
-        out.push_str("<|end_message|>");
-        if *role == "assistant" { out.push_str("<|content_model_end_sampling|>"); }
+        if *role == TOOLS_ROLE { continue; }
+        let (base, name) = role.split_once(':').unwrap_or((role, ""));
+        let token = match base { "assistant" => "<|message_model|>", "system" => "<|message_system|>", "tool" => "<|message_tool|>", _ => "<|message_user|>" };
+        let rtok = format!("{token}{name}");
+        if base != "system" && !emitted { out.push_str(&effort_msg); emitted = true; }
+        let mut text: &str = content;
+        let mut reasoning = "";
+        let mut calls: Vec<(&str, &str)> = Vec::new();
+        if base == "assistant" {
+            if let Some(rest) = text.strip_prefix(REASON) { if let Some((r, t)) = rest.split_once(REASON) { reasoning = r; text = t; } }
+            if let Some(k) = text.find(CALL) {
+                for blk in text[k..].split(CALL).filter(|b| !b.is_empty()) { if let Some((n, a)) = blk.split_once(SEP) { calls.push((n, a)); } }
+                text = &text[..k];
+            }
+            if !reasoning.is_empty() { out.push_str(&rtok); out.push_str("<|content_thinking|>"); out.push_str(reasoning); out.push_str("<|end_message|>"); }
+        }
+        // images (crate::vision::INKLING_IMAGE_TEXT in the content) are messages of their own, in order with the text parts
+        let img = crate::vision::INKLING_IMAGE_TEXT;
+        if text.contains(img) {
+            let parts: Vec<&str> = text.split(img).collect();
+            for (pi, part) in parts.iter().enumerate() {
+                if !part.is_empty() { out.push_str(&rtok); out.push_str("<|content_text|>"); out.push_str(part); out.push_str("<|end_message|>"); }
+                if pi + 1 < parts.len() { out.push_str(&rtok); out.push_str(img); out.push_str("<|end_message|>"); }
+            }
+        } else if !text.is_empty() || !(base == "assistant" && (!calls.is_empty() || !reasoning.is_empty())) {
+            out.push_str(&rtok);
+            out.push_str("<|content_text|>");
+            out.push_str(text);
+            out.push_str("<|end_message|>");
+        }
+        for (n, args) in calls {
+            // {"name":NAME,"args":{key:value,...}} with the keys sorted (the template's dictsort + compact tojson)
+            out.push_str(&format!("<|message_model|>{n}<|content_invoke_tool_json|>{{\"name\":{},\"args\":{args}}}<|end_message|>", serde_json::to_string(n).unwrap()));
+        }
+        if base == "assistant" { out.push_str("<|content_model_end_sampling|>"); }
     }
     if !emitted { out.push_str(&effort_msg); }
     out
