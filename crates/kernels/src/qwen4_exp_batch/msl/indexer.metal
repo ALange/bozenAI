@@ -12,11 +12,23 @@ inline float bfr(float x) { return float(bfloat(x)); }
 #define BLK 4
 #define TOPB 512
 
+// ---- M-RoPE (vision requests): (t, h, w) position of cache slot `s` for rotary frequency pair `j` (of 32).
+// Interleaved sections [11, 11, 10]: j % 3 == 1 (j < 33) -> h, j % 3 == 2 (j < 30) -> w, otherwise t. Slots past the
+// prompt table use slot + delta on all three axes.
+inline float mrope_pos(uint s, uint j, device const int* tab, device const int* meta) {
+    const int tlen = meta[0], delta = meta[1];
+    if (int(s) >= tlen) return float(int(s) + delta);
+    const uint axis = (j % 3 == 1 && j < 33) ? 1u : ((j % 3 == 2 && j < 30) ? 2u : 0u);
+    return float(tab[s * 3 + axis]);
+}
+
 // qk: [T, 640] = 4 q heads (128) + raw key (128). slot < 4: q head -> layernorm (1+w) + RoPE(first 64 dims) -> qout[(t*4+slot)*128];
 // slot 4: raw key copied to raw cache position pos0+t (no norm/rope). Grid (5, T) of one simdgroup (4 dims per lane).
 kernel void idx_prep(device const bfloat* qk [[buffer(0)]], device const bfloat* qw [[buffer(1)]], device bfloat* qout [[buffer(2)]],
                      device bfloat* raw [[buffer(3)]], constant uint& pos0_c [[buffer(4)]], constant float& log_theta [[buffer(5)]],
-                     constant float& eps [[buffer(6)]], device const uint* ctrl [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+                     constant float& eps [[buffer(6)]], device const uint* ctrl [[buffer(7)]],
+                     device const int* rtab [[buffer(20)]], device const int* rmeta [[buffer(21)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     const uint slot = tg.x, t = tg.y;
     const uint pos0 = CTRL ? ctrl[0] : pos0_c;
     device const bfloat* src = qk + (ulong)t * 640 + slot * IHD;
@@ -29,10 +41,9 @@ kernel void idx_prep(device const bfloat* qk [[buffer(0)]], device const bfloat*
     float y[4]; for (int i = 0; i < 4; i++) y[i] = bfr(x[i] * r * (1.0f + float(qw[lane * 4 + i])));
     float p[4]; for (int i = 0; i < 4; i++) p[i] = simd_shuffle_xor(y[i], 8);
     if (lane < 16) {
-        const float pos = float(pos0 + t);
         for (int i = 0; i < 4; i++) {
             const uint j = (lane & 7) * 4 + i;
-            const float ang = pos * precise::exp(-(float(j) / 32.0f) * log_theta);
+            const float ang = mrope_pos(pos0 + t, j, rtab, rmeta) * precise::exp(-(float(j) / 32.0f) * log_theta);
             const float c = precise::cos(ang), s = precise::sin(ang);
             y[i] = lane < 8 ? (y[i] * c - p[i] * s) : (y[i] * c + p[i] * s);
         }
@@ -41,7 +52,7 @@ kernel void idx_prep(device const bfloat* qk [[buffer(0)]], device const bfloat*
 }
 
 // Pooled block b: mean of 4 raw keys (fp32 -> bf16) -> layernorm (1+w) -> RoPE at position 4*b -> pooled[b].
-inline void pool_block(uint b, uint lane, device const bfloat* raw, device const bfloat* kw, device bfloat* pooled, float log_theta, float eps) {
+inline void pool_block(uint b, uint lane, device const bfloat* raw, device const bfloat* kw, device bfloat* pooled, float log_theta, float eps, device const int* rtab, device const int* rmeta) {
     float x[4];
     for (int i = 0; i < 4; i++) {
         float s = 0; for (uint k = 0; k < BLK; k++) s += float(raw[(ulong)(b * BLK + k) * IHD + lane * 4 + i]);
@@ -53,10 +64,10 @@ inline void pool_block(uint b, uint lane, device const bfloat* raw, device const
     float y[4]; for (int i = 0; i < 4; i++) y[i] = bfr(x[i] * r * (1.0f + float(kw[lane * 4 + i])));
     float p[4]; for (int i = 0; i < 4; i++) p[i] = simd_shuffle_xor(y[i], 8);
     if (lane < 16) {
-        const float pos = float(b * BLK);
         for (int i = 0; i < 4; i++) {
             const uint j = (lane & 7) * 4 + i;
-            const float ang = pos * precise::exp(-(float(j) / 32.0f) * log_theta);
+            // a pooled block is rotated with the position of its FIRST token (reference: full_position_ids[..., 4 b])
+            const float ang = mrope_pos(b * BLK, j, rtab, rmeta) * precise::exp(-(float(j) / 32.0f) * log_theta);
             const float c = precise::cos(ang), s = precise::sin(ang);
             y[i] = lane < 8 ? (y[i] * c - p[i] * s) : (y[i] * c + p[i] * s);
         }
@@ -66,18 +77,20 @@ inline void pool_block(uint b, uint lane, device const bfloat* raw, device const
 
 kernel void idx_pool(device const bfloat* raw [[buffer(0)]], device const bfloat* kw [[buffer(1)]], device bfloat* pooled [[buffer(2)]],
                      constant uint& b0 [[buffer(3)]], constant float& log_theta [[buffer(4)]], constant float& eps [[buffer(5)]],
+                     device const int* rtab [[buffer(20)]], device const int* rmeta [[buffer(21)]],
                      uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    pool_block(b0 + tg, lane, raw, kw, pooled, log_theta, eps);
+    pool_block(b0 + tg, lane, raw, kw, pooled, log_theta, eps, rtab, rmeta);
 }
 
 // Control-driven pooling for a speculative pair: grid of `rows` threadgroups; row r just appended position ctrl[0]+r; if that
 // position closes a block, pool it.
 kernel void idx_pool_ctrl(device const bfloat* raw [[buffer(0)]], device const bfloat* kw [[buffer(1)]], device bfloat* pooled [[buffer(2)]],
                           device const uint* ctrl [[buffer(3)]], constant float& log_theta [[buffer(4)]], constant float& eps [[buffer(5)]],
+                          device const int* rtab [[buffer(20)]], device const int* rmeta [[buffer(21)]],
                           uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     const uint pos_r = ctrl[0] + tg;
     if (((pos_r + 1) % BLK) != 0) return;
-    pool_block((pos_r + 1) / BLK - 1, lane, raw, kw, pooled, log_theta, eps);
+    pool_block((pos_r + 1) / BLK - 1, lane, raw, kw, pooled, log_theta, eps, rtab, rmeta);
 }
 
 // scores[b] = sum_h max(q_h . pooled_b, 0) / sqrt(128)   (fp32). Grid ceil(nb/256) x 256 threads.

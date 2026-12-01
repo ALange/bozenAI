@@ -52,6 +52,9 @@ pub trait Engine {
     fn batch_admit(&mut self, _ids: &[u32], _max_tokens: usize, _sampling: Option<Sampling>) -> Result<(usize, Option<u32>, Vec<SlotOut>), String> { Err("no batching".into()) }
     /// Advance all active sequences by one completed command buffer.
     fn batch_step(&mut self) -> Result<Vec<SlotOut>, String> { Err("no batching".into()) }
+    /// `batch_admit` for a prompt with images (`ids` already holds each image's pad tokens, vision::expand_pads).
+    fn batch_admit_vision(&mut self, _ids: &[u32], _images: &[crate::vision::VImage], _max_tokens: usize, _sampling: Option<Sampling>)
+        -> Result<(usize, Option<u32>, Vec<SlotOut>), String> { Err("this model does not accept images with --concurrency".into()) }
     /// Image-pad token id when this model accepts images.
     fn image_token(&self) -> Option<u32> { None }
     /// Generation with images: `req.ids` already holds each image's pad tokens (vision::expand_pads), in image order.
@@ -92,6 +95,64 @@ struct Qwen35 {
     feat_cache: Vec<(u64, (usize, usize, usize), metal_rt::Buffer)>,
 }
 
+impl Qwen35 {
+    /// Image inputs of a prompt: features at the pad rows (tower loaded on first use, features cached by content),
+    /// the M-RoPE table ([len][3] t/h/w positions, [len, delta]), the prefix-cache key (pads -> image pseudo-ids) and the
+    /// encode time.
+    #[allow(clippy::type_complexity)]
+    fn vision_inputs(&mut self, ids: &[u32], images: &[crate::vision::VImage], pad: u32)
+        -> Result<(std::rc::Rc<qwen35::model::VisEmbed>, (metal_rt::Buffer, metal_rt::Buffer), Vec<u32>, f64), String> {
+        let t0 = std::time::Instant::now();
+        if self.vit.is_none() {
+            let vit = qwen35::vit::Vit::load(&self.store.ck, &self.dev)?;
+            if vit.out_hidden != qwen35::H { return Err(format!("vision tower outputs {} features, the model expects {}", vit.out_hidden, qwen35::H)); }
+            let mut kv = kernels::qwen35::Kernels::new_vision(self.dev.clone());
+            kv.share_packed(&self.kernels);   // speculative verify keeps the packed int4 copies
+            self.vit = Some((vit, kv));
+        }
+        let (vit, kv) = self.vit.as_mut().unwrap();
+        let h = qwen35::H;
+        let total: usize = images.iter().map(|i| i.n_tokens).sum();
+        let feats = self.dev.alloc(total.max(1) * h * 2)?;
+        let (mut row, mut hits) = (0usize, 0usize);
+        for im in images {
+            let out = match self.feat_cache.iter().position(|e| e.0 == im.hash && e.1 == im.grid) {
+                Some(i) => { hits += 1; let e = self.feat_cache.remove(i); let b = e.2.clone(); self.feat_cache.push(e); b }
+                None => {
+                    let out = self.dev.alloc(im.n_tokens * h * 2)?;
+                    vit.forward(&self.dev, im, self.merge, &out, None)?;
+                    self.feat_cache.push((im.hash, im.grid, out.clone()));
+                    let cap: usize = std::env::var("BOZEN_VISION_CACHE").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+                    while self.feat_cache.len() > cap { self.feat_cache.remove(0); }
+                    out
+                }
+            };
+            unsafe { std::ptr::copy_nonoverlapping(metal_rt::contents_ptr(&out) as *const u8, (metal_rt::contents_ptr(&feats) as *mut u8).add(row * h * 2), im.n_tokens * h * 2) };
+            row += im.n_tokens;
+        }
+        let abs: Vec<usize> = ids.iter().enumerate().filter(|(_, t)| **t == pad).map(|(i, _)| i).collect();
+        if abs.len() != total { return Err(format!("prompt has {} image tokens, images produce {total}", abs.len())); }
+        let posb = self.dev.buffer_from_bytes(&abs.iter().flat_map(|&a| (a as u32).to_le_bytes()).collect::<Vec<u8>>())?;
+        let grids: Vec<(usize, usize, usize)> = images.iter().map(|i| i.grid).collect();
+        let (pos3, delta) = crate::vision::rope_index(ids, pad, &grids, self.merge);
+        let tab = self.dev.buffer_from_bytes(&pos3.iter().flat_map(|p| p.iter().flat_map(|v| v.to_le_bytes())).collect::<Vec<u8>>())?;
+        let meta = self.dev.buffer_from_bytes(&[(pos3.len() as i32).to_le_bytes(), delta.to_le_bytes()].concat())?;
+        let t_vis = t0.elapsed().as_secs_f64();
+        if std::env::var("BOZEN_TIMING").is_ok() { eprintln!("[vision: {} images ({hits} cached), {total} tokens encoded in {:.1} ms, rope delta {delta}]", images.len(), t_vis * 1e3); }
+        // prefix-cache key: image pads -> pseudo-ids from the image hash and pad index
+        let mut key = ids.to_vec();
+        let (mut img, mut left) = (0usize, images.first().map(|i| i.n_tokens).unwrap_or(0));
+        for (i, t) in ids.iter().enumerate() {
+            if *t != pad { continue; }
+            while left == 0 && img + 1 < images.len() { img += 1; left = images[img].n_tokens; }
+            let hh = images[img].hash.wrapping_add((images[img].n_tokens - left) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            key[i] = 0x8000_0000 | ((hh >> 33) as u32);
+            left -= 1;
+        }
+        Ok((std::rc::Rc::new(qwen35::model::VisEmbed { feats, pos: posb, abs }), (tab, meta), key, t_vis))
+    }
+}
+
 impl Engine for Qwen35 {
     fn render(&self, msgs: &[(&str, &str)], thinking: bool, effort: tokenizer::Effort) -> String {
         tokenizer::chat_prompt(msgs, thinking, effort)
@@ -122,56 +183,11 @@ impl Engine for Qwen35 {
     fn image_token(&self) -> Option<u32> { self.image_token }
     fn generate_vision(&mut self, req: GenReq<'_>, images: &[crate::vision::VImage], emit: &mut dyn FnMut(u32)) -> Result<GenStats, String> {
         let pad = self.image_token.ok_or("this model does not accept images")?;
-        let t0 = std::time::Instant::now();
-        if self.vit.is_none() {
-            let vit = qwen35::vit::Vit::load(&self.store.ck, &self.dev)?;
-            if vit.out_hidden != qwen35::H { return Err(format!("vision tower outputs {} features, the model expects {}", vit.out_hidden, qwen35::H)); }
-            let mut kv = kernels::qwen35::Kernels::new_vision(self.dev.clone());
-            kv.share_packed(&self.kernels);   // speculative verify keeps the packed int4 copies
-            self.vit = Some((vit, kv));
-        }
-        let (vit, kv) = self.vit.as_mut().unwrap();
-        let h = qwen35::H;
-        let total: usize = images.iter().map(|i| i.n_tokens).sum();
-        let feats = self.dev.alloc(total.max(1) * h * 2)?;
-        let (mut row, mut hits) = (0usize, 0usize);
-        for im in images {
-            let out = match self.feat_cache.iter().position(|e| e.0 == im.hash && e.1 == im.grid) {
-                Some(i) => { hits += 1; let e = self.feat_cache.remove(i); let b = e.2.clone(); self.feat_cache.push(e); b }
-                None => {
-                    let out = self.dev.alloc(im.n_tokens * h * 2)?;
-                    vit.forward(&self.dev, im, self.merge, &out, None)?;
-                    self.feat_cache.push((im.hash, im.grid, out.clone()));
-                    let cap: usize = std::env::var("BOZEN_VISION_CACHE").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
-                    while self.feat_cache.len() > cap { self.feat_cache.remove(0); }
-                    out
-                }
-            };
-            unsafe { std::ptr::copy_nonoverlapping(metal_rt::contents_ptr(&out) as *const u8, (metal_rt::contents_ptr(&feats) as *mut u8).add(row * h * 2), im.n_tokens * h * 2) };
-            row += im.n_tokens;
-        }
-        let abs: Vec<usize> = req.ids.iter().enumerate().filter(|(_, t)| **t == pad).map(|(i, _)| i).collect();
-        if abs.len() != total { return Err(format!("prompt has {} image tokens, images produce {total}", abs.len())); }
-        let posb = self.dev.buffer_from_bytes(&abs.iter().flat_map(|&a| (a as u32).to_le_bytes()).collect::<Vec<u8>>())?;
-        let grids: Vec<(usize, usize, usize)> = images.iter().map(|i| i.grid).collect();
-        let (pos3, delta) = crate::vision::rope_index(req.ids, pad, &grids, self.merge);
-        let tab = self.dev.buffer_from_bytes(&pos3.iter().flat_map(|p| p.iter().flat_map(|v| v.to_le_bytes())).collect::<Vec<u8>>())?;
-        let meta = self.dev.buffer_from_bytes(&[(pos3.len() as i32).to_le_bytes(), delta.to_le_bytes()].concat())?;
-        let t_vis = t0.elapsed().as_secs_f64();
-        if std::env::var("BOZEN_TIMING").is_ok() { eprintln!("[vision: {} images ({hits} cached), {total} tokens encoded in {:.1} ms, rope delta {delta}]", images.len(), t_vis * 1e3); }
-        // prefix-cache key: image pads -> pseudo-ids from the image hash and pad index
-        let mut key = req.ids.to_vec();
-        let (mut img, mut left) = (0usize, images.first().map(|i| i.n_tokens).unwrap_or(0));
-        for (i, t) in req.ids.iter().enumerate() {
-            if *t != pad { continue; }
-            while left == 0 && img + 1 < images.len() { img += 1; left = images[img].n_tokens; }
-            let hh = images[img].hash.wrapping_add((images[img].n_tokens - left) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            key[i] = 0x8000_0000 | ((hh >> 33) as u32);
-            left -= 1;
-        }
+        let (emb, (tab, meta), key, t_vis) = self.vision_inputs(req.ids, images, pad)?;
+        let (_, kv) = self.vit.as_mut().unwrap();
         qwen35::set_prefix_key(Some(key));
         kv.set_rope(Some((tab, meta)));
-        qwen35::set_vision(Some(std::rc::Rc::new(qwen35::model::VisEmbed { feats, pos: posb, abs })));
+        qwen35::set_vision(Some(emb));
         let mut sampler = match req.sampling {
             None => Sampler { temp: 0.0, top_k: 1, top_p: 1.0, rng: 1 },
             Some((temp, top_p, top_k, seed)) => Sampler { temp, top_k: top_k as usize, top_p, rng: seed as u64 | 1 },
@@ -194,6 +210,15 @@ impl Engine for Qwen35 {
     fn batch_step(&mut self) -> Result<Vec<SlotOut>, String> {
         let mtp = self.mtp.as_ref().ok_or("no MTP head")?;
         self.batch.as_mut().ok_or("concurrency not enabled")?.step(&self.model, mtp)
+    }
+    fn batch_admit_vision(&mut self, ids: &[u32], images: &[crate::vision::VImage], max_tokens: usize, sampling: Option<Sampling>)
+        -> Result<(usize, Option<u32>, Vec<SlotOut>), String> {
+        let pad = self.image_token.ok_or("this model does not accept images")?;
+        if self.batch.is_none() { return Err("concurrency not enabled".into()); }
+        let (emb, rope, key, _) = self.vision_inputs(ids, images, pad)?;
+        let mtp = self.mtp.as_ref().ok_or("no MTP head")?;
+        let (_, kv) = self.vit.as_mut().unwrap();
+        self.batch.as_mut().unwrap().admit_vis(&self.model, mtp, &self.scratch, ids, max_tokens, sampling, Some((kv, emb, rope, key)))
     }
     fn generate(&mut self, req: GenReq<'_>, emit: &mut dyn FnMut(u32)) -> Result<GenStats, String> {
         // req.sampling is None for greedy (temperature 0); otherwise (temperature, top_p, top_k, seed)
@@ -229,39 +254,13 @@ enum FlashMode {
     NoMtp,
 }
 
-impl Engine for Flash {
-    fn render(&self, msgs: &[(&str, &str)], thinking: bool, effort: tokenizer::Effort) -> String {
-        tokenizer::chat_prompt(msgs, thinking, effort)
-    }
-    fn enable_prefix(&self) {
-        prefix::enable(std::env::var("BOZEN_PREFIX_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(24.0));
-    }
-    fn enable_concurrency(&mut self, n: usize, cap: usize) -> Result<(), String> {
-        let FlashMode::Spec(mtp) = &self.mode else { return Err("--concurrency needs the MTP head (speculative decoding)".into()) };
-        if mtp.draft.is_none() { return Err("--concurrency needs the MTP draft head (BOZEN_DRAFT_VOCAB != 0)".into()); }
-        if !(1..=crate::arch::qwen4_exp::batch::MAX_B).contains(&n) { return Err(format!("--concurrency must be 1..={}", crate::arch::qwen4_exp::batch::MAX_B)); }
-        let bs = crate::arch::qwen4_exp::batch_host::BatchState::new(&self.dev, &self.model, mtp, n, cap)?;
-        let ms = crate::arch::qwen4_exp::batch_host::prefill_mtp_state(&self.dev, cap, self.scratch.max_t)?;
-        self.batch = Some((bs, ms));
-        Ok(())
-    }
-    fn batch_slots(&self) -> usize { self.batch.as_ref().map(|b| b.0.slots()).unwrap_or(1) }
-    fn batch_has_free(&self) -> bool { self.batch.as_ref().is_some_and(|b| b.0.has_free()) }
-    fn batch_active(&self) -> usize { self.batch.as_ref().map(|b| b.0.active()).unwrap_or(0) }
-    fn batch_admit(&mut self, ids: &[u32], max_tokens: usize, sampling: Option<Sampling>) -> Result<(usize, Option<u32>, Vec<SlotOut>), String> {
-        let FlashMode::Spec(mtp) = &self.mode else { return Err("no MTP head".into()) };
-        let (bs, ms) = self.batch.as_mut().ok_or("concurrency not enabled")?;
-        bs.admit(&self.model, mtp, &self.scratch, ms, ids, max_tokens, sampling)
-    }
-    fn batch_step(&mut self) -> Result<Vec<SlotOut>, String> {
-        let FlashMode::Spec(mtp) = &self.mode else { return Err("no MTP head".into()) };
-        let (bs, _) = self.batch.as_mut().ok_or("concurrency not enabled")?;
-        bs.step(&self.model, mtp)
-    }
-    fn image_token(&self) -> Option<u32> { self.image_token }
-    fn generate_vision(&mut self, req: GenReq<'_>, images: &[crate::vision::VImage], emit: &mut dyn FnMut(u32)) -> Result<GenStats, String> {
-        let pad = self.image_token.ok_or("this model does not accept images")?;
-        let FlashMode::Spec(mtp) = &self.mode else { return Err("vision requests need the MTP head (speculative decoding)".into()) };
+impl Flash {
+    /// Image inputs of a prompt: features at the pad rows (tower loaded on first use, features cached by content),
+    /// the M-RoPE table ([len][3] t/h/w positions, [len, delta]), the prefix-cache key (pads -> image pseudo-ids) and the
+    /// encode time.
+    #[allow(clippy::type_complexity)]
+    fn vision_inputs(&mut self, ids: &[u32], images: &[crate::vision::VImage], pad: u32)
+        -> Result<(std::rc::Rc<model::VisEmbed>, (metal_rt::Buffer, metal_rt::Buffer), Vec<u32>, f64), String> {
         let t0 = std::time::Instant::now();
         if self.vit.is_none() {
             let vit = crate::arch::qwen4_exp::vit::Vit::load(&self.store.ck, &self.dev)?;
@@ -290,29 +289,79 @@ impl Engine for Flash {
             unsafe { std::ptr::copy_nonoverlapping(metal_rt::contents_ptr(&out) as *const u8, (metal_rt::contents_ptr(&feats) as *mut u8).add(row * crate::arch::qwen4_exp::hc::H * 2), im.n_tokens * crate::arch::qwen4_exp::hc::H * 2) };
             row += im.n_tokens;
         }
-        let abs: Vec<usize> = req.ids.iter().enumerate().filter(|(_, t)| **t == pad).map(|(i, _)| i).collect();
+        let abs: Vec<usize> = ids.iter().enumerate().filter(|(_, t)| **t == pad).map(|(i, _)| i).collect();
         if abs.len() != total { return Err(format!("prompt has {} image tokens, images produce {total}", abs.len())); }
         let posb = self.dev.buffer_from_bytes(&abs.iter().flat_map(|&a| (a as u32).to_le_bytes()).collect::<Vec<u8>>())?;
         // M-RoPE positions of the prompt + decode delta
         let grids: Vec<(usize, usize, usize)> = images.iter().map(|i| i.grid).collect();
-        let (pos3, delta) = crate::vision::rope_index(req.ids, pad, &grids, self.merge);
+        let (pos3, delta) = crate::vision::rope_index(ids, pad, &grids, self.merge);
         let tab = self.dev.buffer_from_bytes(&pos3.iter().flat_map(|p| p.iter().flat_map(|v| v.to_le_bytes())).collect::<Vec<u8>>())?;
         let meta = self.dev.buffer_from_bytes(&[(pos3.len() as i32).to_le_bytes(), delta.to_le_bytes()].concat())?;
         let t_vis = t0.elapsed().as_secs_f64();
         if std::env::var("BOZEN_TIMING").is_ok() { eprintln!("[vision: {} images ({hits} cached), {total} tokens encoded in {:.1} ms, rope delta {delta}]", images.len(), t_vis * 1e3); }
         // prefix-cache key: each image's pad tokens become pseudo-ids derived from the image hash and the pad index
-        let mut key = req.ids.to_vec();
+        let mut key = ids.to_vec();
         let (mut img, mut left) = (0usize, images.first().map(|i| i.n_tokens).unwrap_or(0));
-        for (i, t) in req.ids.iter().enumerate() {
+        for (i, t) in ids.iter().enumerate() {
             if *t != pad { continue; }
             while left == 0 && img + 1 < images.len() { img += 1; left = images[img].n_tokens; }
             let h = images[img].hash.wrapping_add((images[img].n_tokens - left) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
             key[i] = 0x8000_0000 | ((h >> 33) as u32);
             left -= 1;
         }
+        Ok((std::rc::Rc::new(model::VisEmbed { feats, pos: posb, abs }), (tab, meta), key, t_vis))
+    }
+}
+
+impl Engine for Flash {
+    fn render(&self, msgs: &[(&str, &str)], thinking: bool, effort: tokenizer::Effort) -> String {
+        tokenizer::chat_prompt(msgs, thinking, effort)
+    }
+    fn enable_prefix(&self) {
+        prefix::enable(std::env::var("BOZEN_PREFIX_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(24.0));
+    }
+    fn enable_concurrency(&mut self, n: usize, cap: usize) -> Result<(), String> {
+        let FlashMode::Spec(mtp) = &self.mode else { return Err("--concurrency needs the MTP head (speculative decoding)".into()) };
+        if mtp.draft.is_none() { return Err("--concurrency needs the MTP draft head (BOZEN_DRAFT_VOCAB != 0)".into()); }
+        if !(1..=crate::arch::qwen4_exp::batch::MAX_B).contains(&n) { return Err(format!("--concurrency must be 1..={}", crate::arch::qwen4_exp::batch::MAX_B)); }
+        let bs = crate::arch::qwen4_exp::batch_host::BatchState::new(&self.dev, &self.model, mtp, n, cap)?;
+        let ms = crate::arch::qwen4_exp::batch_host::prefill_mtp_state(&self.dev, cap, self.scratch.max_t)?;
+        self.batch = Some((bs, ms));
+        Ok(())
+    }
+    fn batch_slots(&self) -> usize { self.batch.as_ref().map(|b| b.0.slots()).unwrap_or(1) }
+    fn batch_has_free(&self) -> bool { self.batch.as_ref().is_some_and(|b| b.0.has_free()) }
+    fn batch_active(&self) -> usize { self.batch.as_ref().map(|b| b.0.active()).unwrap_or(0) }
+    fn batch_admit(&mut self, ids: &[u32], max_tokens: usize, sampling: Option<Sampling>) -> Result<(usize, Option<u32>, Vec<SlotOut>), String> {
+        let FlashMode::Spec(mtp) = &self.mode else { return Err("no MTP head".into()) };
+        let (bs, ms) = self.batch.as_mut().ok_or("concurrency not enabled")?;
+        bs.admit(&self.model, mtp, &self.scratch, ms, ids, max_tokens, sampling)
+    }
+    fn batch_admit_vision(&mut self, ids: &[u32], images: &[crate::vision::VImage], max_tokens: usize, sampling: Option<Sampling>)
+        -> Result<(usize, Option<u32>, Vec<SlotOut>), String> {
+        let pad = self.image_token.ok_or("this model does not accept images")?;
+        if self.batch.is_none() { return Err("concurrency not enabled".into()); }
+        let (emb, rope, key, _) = self.vision_inputs(ids, images, pad)?;
+        let FlashMode::Spec(mtp) = &self.mode else { return Err("no MTP head".into()) };
+        let (_, kv) = self.vit.as_mut().unwrap();
+        let (bs, ms) = self.batch.as_mut().unwrap();
+        bs.admit_vis(&self.model, mtp, &self.scratch, ms, ids, max_tokens, sampling, Some((kv, emb, rope, key)))
+    }
+    fn batch_step(&mut self) -> Result<Vec<SlotOut>, String> {
+        let FlashMode::Spec(mtp) = &self.mode else { return Err("no MTP head".into()) };
+        let (bs, _) = self.batch.as_mut().ok_or("concurrency not enabled")?;
+        bs.step(&self.model, mtp)
+    }
+    fn image_token(&self) -> Option<u32> { self.image_token }
+    fn generate_vision(&mut self, req: GenReq<'_>, images: &[crate::vision::VImage], emit: &mut dyn FnMut(u32)) -> Result<GenStats, String> {
+        let pad = self.image_token.ok_or("this model does not accept images")?;
+        if !matches!(self.mode, FlashMode::Spec(_)) { return Err("vision requests need the MTP head (speculative decoding)".into()); }
+        let (emb, (tab, meta), key, t_vis) = self.vision_inputs(req.ids, images, pad)?;
+        let FlashMode::Spec(mtp) = &self.mode else { unreachable!() };
+        let (_, kv) = self.vit.as_mut().unwrap();
         crate::arch::qwen4_exp::decode::set_prefix_key(Some(key));
         kv.set_rope(Some((tab, meta)));
-        crate::arch::qwen4_exp::decode::set_vision(Some(std::rc::Rc::new(model::VisEmbed { feats, pos: posb, abs })));
+        crate::arch::qwen4_exp::decode::set_vision(Some(emb));
         set_sampling(req.sampling);
         let r = spec_generate(&self.model, mtp, kv, &self.dev, req.ids, req.max_tokens, req.ctx, &self.scratch, None, emit);
         kv.set_rope(None);
@@ -364,6 +413,51 @@ struct Inkling {
     batch: Option<inkling2::batch::InkBatch>,
 }
 
+impl Inkling {
+    /// Image features of a prompt (tower loaded on first use, features cached by content) in prompt order, the image
+    /// placeholder positions, the prefix-cache key (placeholders keyed by image content), the cache boundary after the
+    /// last image message, and the encode time.
+    fn vision_inputs(&mut self, ids: &[u32], images: &[crate::vision::VImage], pad: u32)
+        -> Result<(metal_rt::Buffer, Vec<u32>, Vec<u32>, Option<usize>, f64), String> {
+        let t0 = std::time::Instant::now();
+        if self.vit.is_none() {
+            let vit = inkling2::vit::Vit::load(&self.store.ck, &self.dev)?;
+            if vit.out_hidden != inkling2::H { return Err(format!("vision tower outputs {} features, the model expects {}", vit.out_hidden, inkling2::H)); }
+            self.vit = Some(vit);
+        }
+        let total: usize = images.iter().map(|i| i.n_tokens).sum();
+        let positions: Vec<u32> = ids.iter().enumerate().filter(|(_, t)| **t == pad).map(|(i, _)| i as u32).collect();
+        if positions.len() != total { return Err(format!("{} image placeholders for {total} image tokens", positions.len())); }
+        let row = inkling2::H * 2;
+        let feat = self.dev.alloc((total * row).max(16))?;
+        let mut off = 0usize;
+        for im in images {
+            let n = im.n_tokens * row;
+            let cached = self.feat_cache.iter().position(|(h, _, len)| *h == im.hash && *len == n);
+            let src = match cached {
+                Some(i) => { let e = self.feat_cache.remove(i); self.feat_cache.push(e); self.feat_cache.last().unwrap().1.clone() }
+                None => {
+                    let b = self.dev.alloc(n)?;
+                    self.vit.as_mut().unwrap().forward(&self.dev, im, &b, None)?;
+                    self.feat_cache.push((im.hash, b.clone(), n));
+                    if self.feat_cache.len() > 8 { self.feat_cache.remove(0); }
+                    b
+                }
+            };
+            unsafe { std::ptr::copy_nonoverlapping(metal_rt::contents_ptr(&src), metal_rt::contents_ptr(&feat).add(off), n) };
+            off += n;
+        }
+        let enc = t0.elapsed().as_secs_f64();
+        // prefix-cache key: image placeholders keyed by image content; boundary after the last image message
+        let mut key = ids.to_vec();
+        let mut at = 0usize;
+        for im in images { for _ in 0..im.n_tokens { key[positions[at] as usize] = 0x8000_0000 | ((im.hash as u32) & 0x7fff_ffff); at += 1; } }
+        let last = *positions.last().unwrap_or(&0) as usize;
+        let boundary = (last + 2 < ids.len()).then_some(last + 2);
+        Ok((feat, positions, key, boundary, enc))
+    }
+}
+
 impl Engine for Inkling {
     fn render(&self, msgs: &[(&str, &str)], thinking: bool, effort: tokenizer::Effort) -> String {
         inkling2::chat_prompt(msgs, thinking, effort)
@@ -388,46 +482,20 @@ impl Engine for Inkling {
     fn batch_step(&mut self) -> Result<Vec<SlotOut>, String> {
         self.batch.as_mut().ok_or("concurrency not enabled")?.step(&self.model)
     }
+    fn batch_admit_vision(&mut self, ids: &[u32], images: &[crate::vision::VImage], max_tokens: usize, sampling: Option<Sampling>)
+        -> Result<(usize, Option<u32>, Vec<SlotOut>), String> {
+        let pad = self.image_token.ok_or("this model does not accept images")?;
+        if self.batch.is_none() { return Err("concurrency not enabled".into()); }
+        let (feat, positions, key, boundary, _) = self.vision_inputs(ids, images, pad)?;
+        self.batch.as_mut().unwrap().admit_vis(&self.model, &self.scratch, ids, max_tokens, sampling, Some((feat, positions, key, boundary)))
+    }
     /// Encode the images (feature cache by content hash), then generate with their rows placed at the prompt's image
     /// placeholders (after the embedding norm, per prefill chunk).
     fn generate_vision(&mut self, req: GenReq<'_>, images: &[crate::vision::VImage], emit: &mut dyn FnMut(u32)) -> Result<GenStats, String> {
         let pad = self.image_token.ok_or("this model does not accept images")?;
-        let t0 = std::time::Instant::now();
-        if self.vit.is_none() {
-            let vit = inkling2::vit::Vit::load(&self.store.ck, &self.dev)?;
-            if vit.out_hidden != inkling2::H { return Err(format!("vision tower outputs {} features, the model expects {}", vit.out_hidden, inkling2::H)); }
-            self.vit = Some(vit);
-        }
-        let total: usize = images.iter().map(|i| i.n_tokens).sum();
-        let positions: Vec<u32> = req.ids.iter().enumerate().filter(|(_, t)| **t == pad).map(|(i, _)| i as u32).collect();
-        if positions.len() != total { return Err(format!("{} image placeholders for {total} image tokens", positions.len())); }
-        let row = inkling2::H * 2;
-        let feat = self.dev.alloc((total * row).max(16))?;
-        let mut off = 0usize;
-        for im in images {
-            let n = im.n_tokens * row;
-            let cached = self.feat_cache.iter().position(|(h, _, len)| *h == im.hash && *len == n);
-            let src = match cached {
-                Some(i) => { let e = self.feat_cache.remove(i); self.feat_cache.push(e); self.feat_cache.last().unwrap().1.clone() }
-                None => {
-                    let b = self.dev.alloc(n)?;
-                    self.vit.as_mut().unwrap().forward(&self.dev, im, &b, None)?;
-                    self.feat_cache.push((im.hash, b.clone(), n));
-                    if self.feat_cache.len() > 8 { self.feat_cache.remove(0); }
-                    b
-                }
-            };
-            unsafe { std::ptr::copy_nonoverlapping(metal_rt::contents_ptr(&src), metal_rt::contents_ptr(&feat).add(off), n) };
-            off += n;
-        }
-        let enc = t0.elapsed().as_secs_f64();
-        // prefix-cache key: image placeholders keyed by image content; boundary after the last image message
-        let mut key = req.ids.to_vec();
-        let mut at = 0usize;
-        for im in images { for _ in 0..im.n_tokens { key[positions[at] as usize] = 0x8000_0000 | ((im.hash as u32) & 0x7fff_ffff); at += 1; } }
-        let last = *positions.last().unwrap_or(&0) as usize;
+        let (feat, positions, key, boundary, enc) = self.vision_inputs(req.ids, images, pad)?;
         self.state.key = Some(key);
-        self.state.boundary = (last + 2 < req.ids.len()).then_some(last + 2);
+        self.state.boundary = boundary;
         self.state.vis = Some((feat, positions));
         let r = self.generate(req, emit);
         self.state.vis = None; self.state.key = None; self.state.boundary = None;

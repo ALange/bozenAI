@@ -89,6 +89,11 @@ impl InkBatch {
     /// the sequence ended at once).
     pub fn admit(&mut self, model: &Model<'static>, psc: &Scratch, ids: &[u32], max_tokens: usize, sampling: Option<(f32, f32, u32, u32)>)
         -> Result<(usize, Option<u32>, Vec<SlotOut>), String> {
+        self.admit_vis(model, psc, ids, max_tokens, sampling, None)
+    }
+    /// `admit` with image features: (feature rows, placeholder positions, prefix-cache key, cache boundary).
+    pub fn admit_vis(&mut self, model: &Model<'static>, psc: &Scratch, ids: &[u32], max_tokens: usize, sampling: Option<(f32, f32, u32, u32)>,
+                     vis: Option<(Buffer, Vec<u32>, Vec<u32>, Option<usize>)>) -> Result<(usize, Option<u32>, Vec<SlotOut>), String> {
         if ids.is_empty() { return Err("empty prompt".into()); }
         if ids.len() + max_tokens + MAX_DEPTH + 8 > self.cap {
             return Err(format!("prompt of {} tokens plus max_tokens exceeds the per-slot context of {}", ids.len(), self.cap));
@@ -97,12 +102,14 @@ impl InkBatch {
         let s = &mut self.slots[si];
         s.st.reset(); s.ds.reset();
         s.st.key = None; s.st.boundary = None; s.st.vis = None;
+        if let Some((feat, positions, key, boundary)) = vis { s.st.vis = Some((feat, positions)); s.st.key = Some(key); s.st.boundary = boundary; }
         let mut sampler = sampling.map(|(temp, top_p, top_k, seed)| Sampler { temp, top_k: top_k as usize, top_p, rng: (seed as u64) | 1 })
             .filter(|x| x.temp > 0.0 && x.top_k != 1);
         if let Some(x) = sampler.as_mut() { x.top_k = if x.top_k == 0 { 32 } else { x.top_k.min(32) }; }
         std::mem::swap(&mut self.prefix, &mut s.st.prefix);
         let r = prefill(model, Some(&mut s.ds), &mut self.kb, psc, &mut s.st, ids, sampler.is_none());
         std::mem::swap(&mut self.prefix, &mut s.st.prefix);
+        s.st.vis = None; s.st.key = None; s.st.boundary = None;
         let last_rows = match r { Ok(x) => x, Err(e) => { self.free.push(si); return Err(e); } };
         let row = logit_row(last_rows);
         let first = match sampler.as_mut() {

@@ -19,12 +19,24 @@ inline float sigm(float x) {
 // q/k: plain-w RMSNorm per head + RoPE on dims 0..63; v: copy. K/V go straight into the cache [NKV][CAP][HD].
 // q_proj output is 24 heads x 512 = [256 query | 256 gate]; the gate stays in qproj for attn_gate.
 // Grid: (NQ + 2*NKV, T); one simdgroup (32 lanes x 8 dims) per slot.
+
+// ---- M-RoPE (vision requests): (t, h, w) position of cache slot `s` for rotary frequency pair `j` (of 32).
+// Interleaved sections [11, 11, 10]: j % 3 == 1 (j < 33) -> h, j % 3 == 2 (j < 30) -> w, otherwise t. Slots past the
+// prompt table use slot + delta on all three axes.
+inline float mrope_pos(uint s, uint j, device const int* tab, device const int* meta) {
+    const int tlen = meta[0], delta = meta[1];
+    if (int(s) >= tlen) return float(int(s) + delta);
+    const uint axis = (j % 3 == 1 && j < 33) ? 1u : ((j % 3 == 2 && j < 30) ? 2u : 0u);
+    return float(tab[s * 3 + axis]);
+}
+
 kernel void attn_prep(device const bfloat* qproj [[buffer(0)]], device const bfloat* kproj [[buffer(1)]],
                       device const bfloat* vproj [[buffer(2)]], device const bfloat* qw [[buffer(3)]],
                       device const bfloat* kw [[buffer(4)]], device bfloat* qout [[buffer(5)]],
                       device bfloat* kcache [[buffer(6)]], device bfloat* vcache [[buffer(7)]],
                       constant uint& CAP [[buffer(8)]], constant uint& pos0 [[buffer(9)]],
                       constant float& rope_theta [[buffer(10)]], constant float& eps [[buffer(11)]], constant uint& T [[buffer(12)]],
+                      device const int* rtab [[buffer(20)]], device const int* rmeta [[buffer(21)]],
                       uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     const uint slot = tg.x, t = tg.y;
     device const bfloat* src; device const bfloat* w = nullptr; device bfloat* dst; bool norm = true;
@@ -44,11 +56,10 @@ kernel void attn_prep(device const bfloat* qproj [[buffer(0)]], device const bfl
     float p[8];
     for (int i = 0; i < 8; i++) p[i] = simd_shuffle_xor(y[i], 4);
     if (lane < 8) {
-        const float pos = float(pos0 + t);
         for (int i = 0; i < 8; i++) {
             const uint j = (lane & 3) * 8 + i;
             // reference: inv_freq[i] = 1 / theta ** (2i/64); the angle is pos * inv_freq[i] in fp32
-            const float ang = pos * (1.0f / precise::pow(rope_theta, float(j) / 32.0f));
+            const float ang = mrope_pos(pos0 + t, j, rtab, rmeta) * (1.0f / precise::pow(rope_theta, float(j) / 32.0f));
             const float c = precise::cos(ang), s = precise::sin(ang);
             y[i] = lane < 4 ? (y[i] * c - p[i] * s) : (y[i] * c + p[i] * s);
         }

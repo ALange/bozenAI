@@ -134,15 +134,23 @@ pub struct Kernels {
     cache: HashMap<String, Pipeline>,
     sink_buf: Option<Buffer>,
     rope: Option<(Buffer, Buffer)>,
+    /// batch set: the table bound when no sequence table is set (text sequences)
+    null_rope: Option<(Buffer, Buffer)>,
+}
+
+/// The batch set's M-RoPE table for text sequences: no prompt table (meta = [0, 0]), so every position is `slot + 0`
+/// (exactly the plain rotary position).
+fn null_rope(dev: &Device) -> Option<(Buffer, Buffer)> {
+    Some((dev.buffer_from_bytes(&[0u8; 12]).ok()?, dev.buffer_from_bytes(&[0u8; 8]).ok()?))
 }
 
 impl Kernels {
-    pub fn new(dev: Device) -> Self { Self { dev, s: &SINGLE, cache: HashMap::new(), sink_buf: None, rope: None } }
+    pub fn new(dev: Device) -> Self { Self { dev, s: &SINGLE, cache: HashMap::new(), sink_buf: None, rope: None, null_rope: None } }
     /// The concurrency kernel set (separate sources and pipelines).
-    pub fn new_batch(dev: Device) -> Self { Self { dev, s: &BATCH, cache: HashMap::new(), sink_buf: None, rope: None } }
+    pub fn new_batch(dev: Device) -> Self { let null_rope = null_rope(&dev); Self { dev, s: &BATCH, cache: HashMap::new(), sink_buf: None, rope: None, null_rope } }
     pub fn is_batch(&self) -> bool { std::ptr::eq(self.s, &BATCH) }
     /// The vision-request kernel set (separate sources and pipelines; M-RoPE).
-    pub fn new_vision(dev: Device) -> Self { Self { dev, s: &VISION, cache: HashMap::new(), sink_buf: None, rope: None } }
+    pub fn new_vision(dev: Device) -> Self { Self { dev, s: &VISION, cache: HashMap::new(), sink_buf: None, rope: None, null_rope: None } }
     pub fn is_vision(&self) -> bool { std::ptr::eq(self.s, &VISION) }
     /// hidden[pos[i]][s][:] = feat[i][:] for each hyper-connection stream (image features replace the pad embeddings).
     pub fn vision_scatter(&mut self, p: &Pass, rows: usize, h: usize, hcs: usize, base: usize, feat: View, pos: View, hidden: View) -> Result<(), String> {
@@ -155,7 +163,7 @@ impl Kernels {
     }
     /// M-RoPE inputs of the current sequence (vision set only): per-slot (t, h, w) positions [len][3] i32 and meta [len, delta].
     pub fn set_rope(&mut self, tab: Option<(Buffer, Buffer)>) { self.rope = tab; }
-    fn bind_rope(&self, p: &Pass) { if let Some((t, m)) = &self.rope { set_view(p, View::new(t), 20); set_view(p, View::new(m), 21); } }
+    fn bind_rope(&self, p: &Pass) { if let Some((t, m)) = self.rope.as_ref().or(self.null_rope.as_ref()) { set_view(p, View::new(t), 20); set_view(p, View::new(m), 21); } }
 
     fn pso(&mut self, key: &str, src: &str, func: &str) -> Result<Pipeline, String> {
         pipeline(&self.dev, &mut self.cache, format!("{}/{key}", self.s.ns), src, func)

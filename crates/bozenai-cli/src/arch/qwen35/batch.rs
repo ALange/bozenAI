@@ -42,6 +42,10 @@ pub struct QSlot {
     acc_ema: [f64; 5],
     n_gen: usize,
     max_tokens: usize,
+    /// M-RoPE table of an image prompt (t/h/w positions, [len, delta]); None = text (the batch set's null table)
+    rope: Option<(Buffer, Buffer)>,
+    /// prompt-prefix cache entry to store when the sequence ends: (key, first token, MTP cache copy, state snapshots)
+    pc: Option<(Vec<u32>, u32, super::prefix::MtpKv, Vec<std::sync::Arc<super::prefix::StateSnap>>)>,
 }
 
 pub struct Q35Batch {
@@ -64,7 +68,7 @@ impl QSlot {
         let a = |n: usize| dev.alloc(n);
         Ok(Self { st: SeqState::new(dev, cap)?, ms: MtpState::new(dev, cap + 8, MTP_PREFILL)?, ids: a(64)?, vci: a(VERIFY_ROWS * 256)?, vcv: a(VERIFY_ROWS * 256)?,
                   mci: a(256)?, mcv: a(256)?, qid: a(VERIFY_ROWS * 256)?, qp: a(VERIFY_ROWS * 256)?, sampler: None, dsamp: None, cur: 0,
-                  pending: None, round_no: 0, depth: 3, acc_ema: [0.84, 0.78, 0.80, 0.80, 0.80], n_gen: 0, max_tokens: 0 })
+                  pending: None, round_no: 0, depth: 3, acc_ema: [0.84, 0.78, 0.80, 0.80, 0.80], n_gen: 0, max_tokens: 0, rope: None, pc: None })
     }
     fn set_id(&self, slot: usize, tok: u32) { unsafe { *(metal_rt::contents_ptr(&self.ids) as *mut u32).add(slot) = tok } }
 }
@@ -108,28 +112,63 @@ impl Q35Batch {
     #[allow(clippy::too_many_arguments)]
     pub fn admit(&mut self, m: &Model, mtp: &Mtp, psc: &Scratch, ids: &[u32], max_tokens: usize, sampling: Option<(f32, f32, u32, u32)>)
         -> Result<(usize, Option<u32>, Vec<SlotOut>), String> {
+        self.admit_vis(m, mtp, psc, ids, max_tokens, sampling, None)
+    }
+    /// `admit` for an image prompt: `vis` = (the vision kernel set, image features at their pad rows, M-RoPE table).
+    /// The prompt is prefilled (and the MTP head primed) on the vision set exactly as a single-sequence image request;
+    /// the slot keeps the M-RoPE table for its decode rounds on the batch set.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_vis(&mut self, m: &Model, mtp: &Mtp, psc: &Scratch, ids: &[u32], max_tokens: usize, sampling: Option<(f32, f32, u32, u32)>,
+                     vis: Option<(&mut Kernels, std::rc::Rc<super::model::VisEmbed>, (Buffer, Buffer), Vec<u32>)>)
+        -> Result<(usize, Option<u32>, Vec<SlotOut>), String> {
         if ids.is_empty() { return Err("empty prompt".into()); }
         if ids.len() + max_tokens + VERIFY_ROWS + 8 > self.cap { return Err(format!("prompt of {} tokens plus max_tokens exceeds the per-slot context of {}", ids.len(), self.cap)); }
         let si = self.free.pop().ok_or("no free slot")?;
-        let k = &mut self.kb;
+        let (k, rope, emb, key): (&mut Kernels, Option<(Buffer, Buffer)>, _, Vec<u32>) = match vis {
+            Some((kv, emb, rope, key)) => { kv.set_rope(Some(rope.clone())); (kv, Some(rope), Some(emb), key) }
+            None => (&mut self.kb, None, None, ids.to_vec()),
+        };
+        let is_vis = rope.is_some();
         let s = &mut self.slots[si];
+        s.rope = rope;
         s.st.reset(); s.ms.reset(); s.pending = None; s.round_no = 0; s.depth = self.depth; s.acc_ema = [0.84, 0.78, 0.80, 0.80, 0.80];
+        s.st.vis = emb;   // image features replace the pad embeddings of the prompt chunks
         let mut sampler = sampling.map(|(temp, top_p, top_k, seed)| Sampler { temp, top_k: top_k as usize, top_p, rng: (seed as u64) | 1 });
+        s.pc = None;
         let res = (|| -> Result<u32, String> {
             let chunk = psc.max_t;
             let dev = k.dev.clone();
             let next = dev.alloc(ids.len().max(1) * 4)?;
             unsafe { std::ptr::copy_nonoverlapping(ids[1..].as_ptr(), metal_rt::contents_ptr(&next) as *mut u32, ids.len() - 1) };
+            // prompt-prefix cache (as the single-sequence path): restore the longest cached prefix, prefill the rest
+            let use_pc = super::prefix::enabled() && ids.len() > 1;
+            let (mut start, mut snaps): (usize, Vec<std::sync::Arc<super::prefix::StateSnap>>) = (0, vec![]);
+            if use_pc {
+                if let Some((ei, sn, inh)) = super::prefix::lookup(&key) {
+                    super::prefix::restore(ei, &sn, &mut s.st, Some(&mut s.ms.kv));
+                    start = sn.b; snaps = inh;
+                    crate::engine::LAST_CACHED.store(start, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            // segments from `start`; image prompts: an extra boundary right after the last image pad (a cacheable prefix)
+            let img_end = s.st.vis.as_ref().and_then(|v| v.abs.last()).map(|&l| l + 1).filter(|&b| use_pc && b > start && b < ids.len());
+            let mut bounds: Vec<(usize, usize)> = Vec::new();
+            { let mut pos = start; while pos < ids.len() { let mut end = (pos + chunk).min(ids.len()); if let Some(b) = img_end { if b > pos && b < end { end = b; } } bounds.push((pos, end)); pos = end; } }
             let mut cur = 0u32;
-            for (i, c) in ids.chunks(chunk).enumerate() {
-                let last = (i + 1) * chunk >= ids.len();
-                cur = m.forward(k, c, psc, &mut s.st, None, last)?;
-                prime_mtp(mtp, k, m, psc, &mut s.ms, View::new(&next), ids.len(), i * chunk, c.len())?;
+            for &(pos, end) in &bounds {
+                let last = end == ids.len();
+                cur = m.forward(k, &ids[pos..end], psc, &mut s.st, None, last)?;
+                prime_mtp(mtp, k, m, psc, &mut s.ms, View::new(&next), ids.len(), pos, end - pos)?;
+                if use_pc { snaps.push(std::sync::Arc::new(super::prefix::snap_state(&s.st, end))); }
             }
             if let Some(smp) = sampler.as_mut() { cur = smp.sample(metal_rt::read_bytes(&psc.logits, VOCAB * 2)); }
+            if use_pc {
+                { let p = k.begin()?; p.finish()?; }   // the queue is serial: the MTP priming passes are done
+                s.pc = Some((key.clone(), cur, super::prefix::mtp_to_host(&s.ms.kv), snaps));
+            }
             // MTP seed row (primed head): the last prompt position with the first generated token -> first draft in ids[1]
             let t = ids.len();
-            let last_start = (t - 1) / chunk * chunk;
+            let last_start = bounds.last().map(|b| b.0).unwrap_or(0);
             let n0 = seed_rows(t, last_start, true);
             let mut shift: Vec<u32> = ids[t - n0 + 1..].to_vec();
             shift.push(cur);
@@ -141,6 +180,8 @@ impl Q35Batch {
             p.finish()?;
             Ok(cur)
         })();
+        if is_vis { k.set_rope(None); }
+        self.slots[si].st.vis = None;
         let cur = match res { Ok(c) => c, Err(e) => { self.free.push(si); return Err(e); } };
         let s = &mut self.slots[si];
         s.sampler = sampler; s.cur = cur; s.n_gen = 0; s.max_tokens = max_tokens;
@@ -161,6 +202,7 @@ impl Q35Batch {
         let mut rows: Vec<(usize, usize)> = Vec::new();   // (slot, verify rows)
         for &si in &self.active {
             let s = &mut self.slots[si];
+            k.set_rope(s.rope.clone());   // the MTP head's rotary positions (image prompts: M-RoPE table)
             s.round_no += 1;
             s.set_id(0, s.cur);
             let ctr0 = (s.round_no as u32) * 8;
@@ -181,6 +223,7 @@ impl Q35Batch {
             s.pending = Some((0, s.depth, vec![], saved, 0));   // placeholder: saved MTP length (filled after acceptance)
             rows.push((si, s.depth + 1));
         }
+        k.set_rope(None);
         // ---- one verify pass over all sequences' rows
         let mut row0 = Vec::with_capacity(rows.len());
         let mut acc = 0usize;
@@ -246,9 +289,11 @@ impl Q35Batch {
                         let c: &KvCache = &self.slots[si].st.kv[ai];
                         let o = row0[i];
                         let qb = o * NQ * HD * 2;   // this sequence's q block ([NQ][r][HD], head-major within the block)
+                        k.set_rope(self.slots[si].rope.clone());
                         k.attn_prep(&p, r, c.cap, c.len, ROPE_THETA, EPS, at(&a.qproj, o * NQ * 2 * HD * 2), at(&a.kproj, o * NKV * HD * 2), at(&a.vproj, o * NKV * HD * 2),
                                     w.q_norm, w.k_norm, at(&a.q, qb), v(&c.k), v(&c.v))?;
                     }
+                    k.set_rope(None);
                     p.barrier();
                     let mut nch = vec![0usize; rows.len()];
                     for (i, &(si, r)) in rows.iter().enumerate() {
@@ -335,7 +380,11 @@ impl Q35Batch {
             let n: usize = out.iter().map(|o| o.toks.len()).sum();
             eprintln!("[q35 batch B={} rows {t}: {:.2} ms/round, {n} tokens, {:.0} tok/s]", rows.len(), gpu_wall * 1e3, n as f64 / gpu_wall);
         }
-        for si in finished { self.active.retain(|&x| x != si); self.free.push(si); }
+        for si in finished {
+            // the sequence's prompt prefix into the cache (state snapshots taken during admission)
+            if let Some((key, first, mk, snaps)) = self.slots[si].pc.take() { super::prefix::insert(&key, first, &self.slots[si].st, mk, snaps); }
+            self.active.retain(|&x| x != si); self.free.push(si);
+        }
         // depth policy (one depth for the whole batch): maximize expected tokens of all running sequences per measured
         // round cost at the resulting row count. Rows of every sequence share the weight stream, so the cost depends on
         // the TOTAL rows (and steps where the kernel route changes), not on one sequence's depth.

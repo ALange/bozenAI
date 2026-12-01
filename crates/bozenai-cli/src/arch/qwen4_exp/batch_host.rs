@@ -77,14 +77,29 @@ impl BatchState {
     #[allow(clippy::too_many_arguments)]
     pub fn admit(&mut self, m: &Model, mtp: &Mtp, sc: &Scratch, ms: &mut MtpState, ids: &[u32], max_tokens: usize, sampling: Option<(f32, f32, u32, u32)>)
         -> Result<(usize, Option<u32>, Vec<SlotOut>), String> {
+        self.admit_vis(m, mtp, sc, ms, ids, max_tokens, sampling, None)
+    }
+    /// `admit` for an image prompt: `vis` = (the vision kernel set, image features at their pad rows, M-RoPE table,
+    /// prefix-cache key with the pads as image pseudo-ids). Prefill and MTP priming run on the vision set exactly as a
+    /// single-sequence image request; the slot keeps the M-RoPE table for its rounds on the batch set.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn admit_vis(&mut self, m: &Model, mtp: &Mtp, sc: &Scratch, ms: &mut MtpState, ids: &[u32], max_tokens: usize, sampling: Option<(f32, f32, u32, u32)>,
+                     vis: Option<(&mut Kernels, std::rc::Rc<model::VisEmbed>, (metal_rt::Buffer, metal_rt::Buffer), Vec<u32>)>)
+        -> Result<(usize, Option<u32>, Vec<SlotOut>), String> {
         let drained = self.drain()?;
         let si = self.free.pop().ok_or("no free slot")?;
         let depth_max = 3usize;
         if ids.len() + max_tokens + (depth_max + 1) * GROUP * (PDEPTH + 2) + 8 >= self.cap { self.free.push(si); return Err(format!("prompt of {} tokens plus max_tokens exceeds the per-slot context of {}", ids.len(), self.cap)); }
-        let k = &mut self.kb;
+        let (k, rope, emb, key): (&mut Kernels, _, _, Vec<u32>) = match vis {
+            Some((kv, emb, rope, key)) => { kv.set_rope(Some(rope.clone())); (kv, Some(rope), Some(emb), key) }
+            None => (&mut self.kb, None, None, ids.to_vec()),
+        };
+        let is_vis = rope.is_some();
         let dev = k.dev.clone();
         let slot = &mut self.slots[si];
         slot.seq.reset();
+        slot.seq.vis = emb;   // image features replace the pad embeddings of the prompt chunks
+        slot.rope = rope;
         slot.mkv.len = 0;
         std::mem::swap(&mut ms.kv, &mut slot.mkv);   // the shared MTP work state runs on this slot's MTP cache
         let res = (|| -> Result<(u32, Vec<u32>, Vec<Arc<prefix::StateSnap>>), String> {
@@ -94,14 +109,17 @@ impl BatchState {
             let chunk = sc.max_t.min(prefill_chunk());
             let use_pc = prefix::enabled();
             let (mut start, mut snaps): (usize, Vec<Arc<prefix::StateSnap>>) = (0, vec![]);
-            if use_pc { if let Some((ei, s, inh)) = prefix::lookup(ids) { prefix::restore(ei, &s, seq, &mut ms.kv); start = s.b; snaps = inh; } }
+            if use_pc { if let Some((ei, s, inh)) = prefix::lookup(&key) { prefix::restore(ei, &s, seq, &mut ms.kv); start = s.b; snaps = inh; } }
             crate::engine::LAST_CACHED.store(start, std::sync::atomic::Ordering::Relaxed);
             let rem = ids.len() - start;
             let nseg = rem.div_ceil(chunk).max(1);
             let chunk = rem.div_ceil(nseg).div_ceil(64).saturating_mul(64).min(chunk).max(64);
             let (mut bonus, mut last_rows, mut pos) = (0u32, 1usize, start);
+            // image prompts: a segment (and cache) boundary right after the last image pad, as the single-sequence path
+            let img_end = seq.vis.as_ref().and_then(|v| v.abs.last()).map(|&l| l + 1).filter(|&b| use_pc && b > start && b < ids.len());
             while pos < ids.len() {
-                let end = (pos + chunk).min(ids.len());
+                let mut end = (pos + chunk).min(ids.len());
+                if let Some(b) = img_end { if b > pos && b < end { end = b; } }
                 let c = &ids[pos..end];
                 let last = end == ids.len();
                 if last { last_rows = c.len(); }
@@ -134,6 +152,8 @@ impl BatchState {
             Ok((bonus, drafts, snaps))
         })();
         std::mem::swap(&mut ms.kv, &mut slot.mkv);
+        if is_vis { k.set_rope(None); }
+        slot.seq.vis = None;
         let (bonus, drafts, snaps) = match res { Ok(x) => x, Err(e) => { self.free.push(si); return Err(e); } };
         // per-sequence sampling setup (as in spec_generate)
         let dtemp: f32 = std::env::var("BOZEN_DRAFT_TEMP").ok().and_then(|v| v.parse().ok()).unwrap_or(sampling.map(|x| x.0).unwrap_or(1.0));
@@ -143,10 +163,10 @@ impl BatchState {
         slot.dsample = if qdraft { sampling.map(|(_, tp, tk, seed)| (dtemp, tp, tk, seed ^ 0x5bd1e995)) } else { None };
         if qdraft { slot.sp.init_q_onehot(&drafts); }
         if self.eos.contains(&bonus) || max_tokens == 0 {
-            self.release(si, ids, bonus, snaps);
+            self.release(si, &key, bonus, snaps);
             return Ok((si, None, drained));
         }
-        self.runs.push(Run { slot: si, ids: ids.to_vec(), bonus, snaps, n_out: 1, max_tokens, enq: 0, done_rounds: 0, stopped: max_tokens <= 1, in_flight: 0 });
+        self.runs.push(Run { slot: si, ids: key, bonus, snaps, n_out: 1, max_tokens, enq: 0, done_rounds: 0, stopped: max_tokens <= 1, in_flight: 0 });
         if max_tokens <= 1 { let mut d = drained; d.extend(self.retire()?); return Ok((si, Some(bonus), d)); }
         Ok((si, Some(bonus), drained))
     }

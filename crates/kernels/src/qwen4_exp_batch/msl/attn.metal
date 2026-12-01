@@ -15,6 +15,16 @@ inline float sigm(float x) { return 1.0f / (1.0f + exp(-x)); }
 #define NKV 2
 #define ROT 64
 
+// ---- M-RoPE (vision requests): (t, h, w) position of cache slot `s` for rotary frequency pair `j` (of 32).
+// Interleaved sections [11, 11, 10]: j % 3 == 1 (j < 33) -> h, j % 3 == 2 (j < 30) -> w, otherwise t. Slots past the
+// prompt table use slot + delta on all three axes.
+inline float mrope_pos(uint s, uint j, device const int* tab, device const int* meta) {
+    const int tlen = meta[0], delta = meta[1];
+    if (int(s) >= tlen) return float(int(s) + delta);
+    const uint axis = (j % 3 == 1 && j < 33) ? 1u : ((j % 3 == 2 && j < 30) ? 2u : 0u);
+    return float(tab[s * 3 + axis]);
+}
+
 // q/k: RMSNorm (1+w) per head + RoPE on the first 64 dims; v: copy. K/V go straight into the cache [NKV][CAP][HD].
 // Grid: (NQ + 2*NKV simdgroup slots, T); one simdgroup (32 lanes x 8 dims) per slot.
 kernel void attn_prep(device const bfloat* qproj [[buffer(0)]], device const bfloat* kproj [[buffer(1)]],
@@ -24,6 +34,7 @@ kernel void attn_prep(device const bfloat* qproj [[buffer(0)]], device const bfl
                       constant uint& CAP [[buffer(8)]], constant uint& pos0_c [[buffer(9)]],
                       constant float& log_theta [[buffer(10)]], constant float& eps [[buffer(11)]], constant uint& T [[buffer(12)]],
                       device const uint* ctrl [[buffer(13)]],
+                      device const int* rtab [[buffer(20)]], device const int* rmeta [[buffer(21)]],
                       uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     const uint slot = tg.x, t = tg.y;
     const uint pos0 = CTRL ? ctrl[0] : pos0_c;
@@ -44,10 +55,9 @@ kernel void attn_prep(device const bfloat* qproj [[buffer(0)]], device const bfl
     float p[8];
     for (int i = 0; i < 8; i++) p[i] = simd_shuffle_xor(y[i], 4);
     if (lane < 8) {
-        const float pos = float(pos0 + t);
         for (int i = 0; i < 8; i++) {
             const uint j = (lane & 3) * 8 + i;
-            const float ang = pos * precise::exp(-(float(j) / 32.0f) * log_theta);
+            const float ang = mrope_pos(pos0 + t, j, rtab, rmeta) * precise::exp(-(float(j) / 32.0f) * log_theta);
             const float c = precise::cos(ang), s = precise::sin(ang);
             y[i] = lane < 4 ? (y[i] * c - p[i] * s) : (y[i] * c + p[i] * s);
         }

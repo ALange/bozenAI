@@ -3480,7 +3480,13 @@ fn bench(a: &[String]) -> Result<(), String> {
     let ctxs = bench_contexts(a)?;
     let n_gen: usize = config::opt_parse(a, "--gen", "benchmark", "context_gen", 300)?;
     if let Some(url) = arg_val(a, "--url") {
-        if let Some(imgs) = arg_val(a, "--image") { return bench_image(a, &url, so, gen_max, &imgs); }
+        if let Some(imgs) = arg_val(a, "--image") {
+            if let Some(cl) = arg_val(a, "--clients") {
+                let clients: Vec<usize> = cl.split(',').filter(|x| !x.is_empty()).map(|x| x.trim().parse::<usize>().map_err(|_| format!("bad --clients entry {x}"))).collect::<Result<_, _>>()?;
+                return bench_image_clients(a, &url, so, gen_max, &imgs, &clients);
+            }
+            return bench_image(a, &url, so, gen_max, &imgs);
+        }
         if let Some(cl) = arg_val(a, "--clients") {
             let clients: Vec<usize> = cl.split(',').filter(|x| !x.is_empty()).map(|x| x.trim().parse::<usize>().map_err(|_| format!("bad --clients entry {x}"))).collect::<Result<_, _>>()?;
             return bench_clients(a, &url, so, gen_max, &clients);
@@ -4209,6 +4215,72 @@ fn bench_image(a: &[String], url: &str, so: (f32, f32, usize, u64), gen_max: usi
 /// Concurrent clients against a server: for each N, N threads each send `--per-client` requests (code and prose
 /// alternating, distinct prompts) back to back. Reports aggregate throughput (all completion tokens / wall time),
 /// per-request decode tok/s and time to first token (from send, includes queueing).
+/// `benchmark --url U --image a,b,c --clients 1,2,4,8 [--per-client N] [--image-tag-first]`: concurrent image requests.
+/// Client c's request i describes image (c + i) mod n_images with a unique tag (after the image by default, so a
+/// repeated image may come from a prefix cache; before it with --image-tag-first). Aggregate decode tok/s, per-request
+/// decode and TTFT as `--clients`.
+fn bench_image_clients(a: &[String], url: &str, so: (f32, f32, usize, u64), gen_max: usize, files: &str, clients: &[usize]) -> Result<(), String> {
+    let r = remote_open(a, url)?;
+    let per: usize = arg_val(a, "--per-client").and_then(|x| x.parse().ok()).unwrap_or(3);
+    let tag_first = a.iter().any(|x| x == "--image-tag-first");
+    let enc = |b: &[u8]| -> String { const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut o = String::with_capacity(b.len() * 4 / 3 + 4);
+        for c in b.chunks(3) { let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+            o.push(T[(n >> 18) as usize & 63] as char); o.push(T[(n >> 12) as usize & 63] as char);
+            o.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' }); o.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' }); }
+        o };
+    let uris: Vec<String> = files.split(',').map(|f| -> Result<String, String> {
+        let bytes = std::fs::read(f).map_err(|e| format!("{f}: {e}"))?;
+        let mime = if f.ends_with(".png") { "image/png" } else if f.ends_with(".webp") { "image/webp" } else { "image/jpeg" };
+        Ok(format!("data:{mime};base64,{}", enc(&bytes)))
+    }).collect::<Result<_, _>>()?;
+    // returns (completion tokens, TTFT s, decode tok/s)
+    let send = |uri: &str, seed: u64| -> Result<(usize, f64, f64), String> {
+        let text = serde_json::json!({"type": "text", "text": "Describe this image in detail."});
+        let tag = serde_json::json!({"type": "text", "text": format!("{} ", bench_tag(seed))});
+        let img = serde_json::json!({"type": "image_url", "image_url": {"url": uri}});
+        let content = if tag_first { serde_json::json!([tag, img, text]) } else { serde_json::json!([img, tag, text]) };
+        let mut body = serde_json::json!({"model": r.model, "max_tokens": gen_max, "stream": true, "stream_options": {"include_usage": true},
+            "chat_template_kwargs": {"enable_thinking": false}, "temperature": so.0, "top_p": so.1, "seed": seed as u32,
+            "messages": [{"role": "user", "content": content}]});
+        if so.2 > 0 { body["top_k"] = serde_json::json!(so.2); }
+        let t0 = Instant::now();
+        let (mut first, mut last, mut n, mut err) = (None::<f64>, 0f64, 0usize, String::new());
+        let code = http_lines(&r.host, r.port, "POST", "/v1/chat/completions", r.key.as_deref(), &body.to_string(), &mut |l| {
+            let Some(d) = l.strip_prefix("data:") else { if !l.is_empty() { err.push_str(l); } return };
+            let Ok(j) = serde_json::from_str::<serde_json::Value>(d.trim()) else { return };
+            if let Some(u) = j.get("usage").filter(|u| !u.is_null()) { n = u["completion_tokens"].as_u64().unwrap_or(0) as usize; }
+            let c = &j["choices"][0]["delta"];
+            if c["content"].as_str().is_some_and(|x| !x.is_empty()) || c["reasoning_content"].as_str().is_some_and(|x| !x.is_empty()) {
+                let now = t0.elapsed().as_secs_f64(); first.get_or_insert(now); last = now; }
+        })?;
+        if code != 200 { return Err(format!("HTTP {code}: {}", err.chars().take(300).collect::<String>())); }
+        let f = first.ok_or("no tokens")?;
+        Ok((n, f, (n.max(2) - 1) as f64 / (last - f).max(1e-9)))
+    };
+    println!("concurrent image benchmark of {url} (model {}) | {} | thinking off | {} images, {per} requests per client, up to {gen_max} tokens each{}",
+             r.model, sampling_desc(so), uris.len(), if tag_first { ", tag before the image" } else { "" });
+    eprintln!("[warm-up ...]");
+    for u in &uris { send(u, 1)?; }
+    println!("{:>7} | {:>10} {:>9} | {:>14} {:>14} | {:>10} {:>10} | {:>6}", "clients", "aggregate", "wall s", "decode/req p50", "decode/req min", "TTFT p50", "TTFT p95", "errors");
+    for &n in clients {
+        let t0 = Instant::now();
+        let results: Vec<Vec<Result<(usize, f64, f64), String>>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..n).map(|c| { let (uris, send) = (&uris, &send); sc.spawn(move || {
+                (0..per).map(|i| send(&uris[(c + i) % uris.len()], (n * 10_000 + c * 131 + i) as u64)).collect::<Vec<_>>()
+            }) }).collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        });
+        let wall = t0.elapsed().as_secs_f64();
+        let (mut toks, mut errs, mut dec, mut ttft) = (0usize, 0usize, vec![], vec![]);
+        for x in results.iter().flatten() { match x { Ok((c, f, d)) => { toks += c; dec.push(*d); ttft.push(*f * 1e3); } Err(e) => { errs += 1; eprintln!("  error: {e}"); } } }
+        let q = |v: &mut Vec<f64>, p: f64| { if v.is_empty() { return 0.0 } v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v[((v.len() - 1) as f64 * p).round() as usize] };
+        let dmin = dec.iter().cloned().fold(f64::INFINITY, f64::min);
+        println!("{:>7} | {:>6.1} t/s {:>9.1} | {:>10.1} t/s {:>10.1} t/s | {:>7.0} ms {:>7.0} ms | {:>6}", n, toks as f64 / wall, wall, q(&mut dec.clone(), 0.5), if dmin.is_finite() { dmin } else { 0.0 }, q(&mut ttft.clone(), 0.5), q(&mut ttft, 0.95), errs);
+    }
+    Ok(())
+}
+
 fn bench_clients(a: &[String], url: &str, so: (f32, f32, usize, u64), gen_max: usize, clients: &[usize]) -> Result<(), String> {
     let r = remote_open(a, url)?;
     let per: usize = arg_val(a, "--per-client").and_then(|x| x.parse().ok()).unwrap_or(4);

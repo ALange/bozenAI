@@ -135,17 +135,21 @@ fn batch_loop(engine: &mut dyn engine::Engine, tk: &tokenizer::Tokenizer, ctx: u
     loop {
         // admit as many queued requests as there are free slots (block only when nothing is running)
         while engine.batch_has_free() {
-            let job = if live.is_empty() { match rx.recv() { Ok(j) => j, Err(_) => return Ok(()) } } else { match rx.try_recv() { Ok(j) => j, Err(_) => break } };
+            let mut job = if live.is_empty() { match rx.recv() { Ok(j) => j, Err(_) => return Ok(()) } } else { match rx.try_recv() { Ok(j) => j, Err(_) => break } };
             metrics::dequeued();
-            if !job.images.is_empty() {
-                let _ = job.reply.send(Event::Error("400 Bad Request", "image inputs are not supported with --concurrency yet (run serve without it for vision)".into()));
-                metrics::failed(&job.id); continue;
-            }
             let refs: Vec<(&str, &str)> = job.msgs.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect();
             let prompt = engine.render(&refs, job.think, job.effort);
             let open = reasoning::prompt_opens_thinking(&prompt);
             let chan = reasoning::prompt_uses_channels(&prompt);
-            let ids = tk.encode(&prompt);
+            let mut ids = tk.encode(&prompt);
+            if !job.images.is_empty() {
+                // each image placeholder becomes the image's pad tokens (as on the single-sequence path)
+                let pad = engine.image_token().unwrap_or(u32::MAX);
+                match crate::vision::expand_pads(&ids, pad, &job.images.iter().map(|i| i.n_tokens).collect::<Vec<_>>()) {
+                    Ok(x) => ids = x,
+                    Err(e) => { let _ = job.reply.send(Event::Error("400 Bad Request", e)); metrics::failed(&job.id); continue; }
+                }
+            }
             if ids.len() + job.max_tokens + 64 > ctx {
                 let _ = job.reply.send(Event::Error("400 Bad Request", format!("prompt of {} tokens plus max_tokens exceeds the per-slot context of {ctx}", ids.len())));
                 metrics::failed(&job.id); continue;
@@ -154,7 +158,9 @@ fn batch_loop(engine: &mut dyn engine::Engine, tk: &tokenizer::Tokenizer, ctx: u
             let started = Instant::now();
             metrics::begin(&job.id, ids.len(), job.max_tokens, started.duration_since(job.arrived).as_secs_f64());
             engine::LAST_CACHED.store(0, std::sync::atomic::Ordering::Relaxed);
-            match engine.batch_admit(&ids, job.max_tokens, job.sampling) {
+            let admitted = if job.images.is_empty() { engine.batch_admit(&ids, job.max_tokens, job.sampling) }
+                           else { let images = std::mem::take(&mut job.images); engine.batch_admit_vision(&ids, &images, job.max_tokens, job.sampling) };
+            match admitted {
                 Ok((slot, first, outs)) => {
                     dispatch(&mut live, outs);
                     let prefill = started.elapsed().as_secs_f64();

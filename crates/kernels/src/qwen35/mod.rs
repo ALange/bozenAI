@@ -109,6 +109,8 @@ pub struct Kernels {
     pub dev: Device,
     s: &'static Srcs,
     rope: Option<(Buffer, Buffer)>,
+    /// batch set: the table bound when no sequence table is set (text sequences)
+    null_rope: Option<(Buffer, Buffer)>,
     cache: HashMap<String, Pipeline>,
     /// split-K partials for `qverify` (fp32 [splits][m][n]), allocated once on first use (m <= 8, n <= VOCAB).
     qpart: Option<Buffer>,
@@ -128,6 +130,12 @@ pub const QPART_SPLITS: usize = 8;
 pub const QPART_ROWS: usize = 8;
 /// fp32 split-K partial capacity of `qvnax` (elements): ksplit * rows * N, max over the 27B shapes is 34 * 5 * 5120.
 pub const QN_PART_ELEMS: usize = 4 << 20;
+
+/// The batch set's M-RoPE table for text sequences: no prompt table (meta = [0, 0]), so every position is `slot + 0`
+/// (exactly the plain rotary position).
+fn null_rope(dev: &Device) -> Option<(Buffer, Buffer)> {
+    Some((dev.buffer_from_bytes(&[0u8; 12]).ok()?, dev.buffer_from_bytes(&[0u8; 8]).ok()?))
+}
 
 impl Kernels {
     pub fn new(dev: Device) -> Self { Self::with_srcs(dev, &SINGLE) }
@@ -150,7 +158,7 @@ impl Kernels {
     }
     /// Share another instance's tile-repacked verify weights (`pack_verify`): same buffers, no copy.
     pub fn share_packed(&mut self, other: &Kernels) { self.packed = other.packed.clone(); self.packed_bufs = other.packed_bufs.clone(); }
-    fn with_srcs(dev: Device, s: &'static Srcs) -> Self { Self { dev, s, rope: None, cache: HashMap::new(), qpart: None, qnpart: None, packed: HashMap::new(), packed_bufs: Vec::new(), xsum: None, a8meta: HashMap::new() } }
+    fn with_srcs(dev: Device, s: &'static Srcs) -> Self { let null_rope = if std::ptr::eq(s, &BATCH) { null_rope(&dev) } else { None }; Self { dev, s, rope: None, null_rope, cache: HashMap::new(), qpart: None, qnpart: None, packed: HashMap::new(), packed_bufs: Vec::new(), xsum: None, a8meta: HashMap::new() } }
 
     fn pso(&mut self, key: &str, src: &str, func: &str) -> Result<Pipeline, String> {
         pipeline(&self.dev, &mut self.cache, format!("{}/{key}", self.s.ns), src, func)
@@ -620,7 +628,7 @@ impl Kernels {
         set_view(p, qproj, 0); set_view(p, kproj, 1); set_view(p, vproj, 2); set_view(p, qw, 3); set_view(p, kw, 4);
         set_view(p, qout, 5); set_view(p, kc, 6); set_view(p, vc, 7);
         set_u32(p, cap as u32, 8); set_u32(p, pos0 as u32, 9); set_f32(p, log_theta, 10); set_f32(p, eps, 11); set_u32(p, t as u32, 12);
-        if let Some((rt, rm)) = &self.rope { set_view(p, View::new(rt), 20); set_view(p, View::new(rm), 21); } p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(24 + 2 * 4, t), size(32, 1));
+        if let Some((rt, rm)) = self.rope.as_ref().or(self.null_rope.as_ref()) { set_view(p, View::new(rt), 20); set_view(p, View::new(rm), 21); } p.pre(); p.enc.dispatchThreadgroups_threadsPerThreadgroup(size(24 + 2 * 4, t), size(32, 1));
         Ok(())
     }
 

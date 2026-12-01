@@ -415,3 +415,12 @@ Long-context decode: attn_dec3 with 256-key splits (attn_dec4 lane-per-key varia
   near-tie: the attention split partition and the multi-row kernel variants depend on the verify row count, as
   different draft depths do in single-user decoding.
 - Results: [`bench/results/2026-12-01-inkling-concurrency.md`](../bench/results/2026-12-01-inkling-concurrency.md).
+
+## Image requests under `--concurrency` (2026-12-01)
+- `InkBatch::admit_vis`: the slot's state gets the image features, the content-keyed prefix-cache key and the boundary
+  after the last image (as `generate_vision`); the batch copy of `scatter_rows` places the features during admission.
+  Positions are 1-D, so decode rounds need nothing else. With a fixed depth and the per-sequence drafter the batched
+  answer to an image prompt is identical to the single-request one.
+- Qwen models (same commit): admission prefills on the vision kernel set into the slot (same state layout); the batch
+  copies of `attn_prep` / `idx_prep` / `idx_pool` read positions through `mrope_pos` with a per-sequence table (text
+  sequences bind an empty table, so text output is bit-identical); 27B batch admission gained the prefix cache.

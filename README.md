@@ -94,6 +94,17 @@ Aggregate decode throughput of 1 / 2 / 4 / 8 clients sending code and prose prom
 | Qwen3.8-27B | 100 / 135 / 200 / 251 tok/s | **108 / 168 / 229 / 273 tok/s** |
 | Inkling-2-Mini | 117 / 115 / 178 / 260 tok/s | **125 / 178 / 243 / 294 tok/s** |
 
+### Concurrent image requests (`serve --concurrency 8` vs oMLX with `max_concurrent_requests = 8`)
+
+Aggregate decode throughput of 1 / 2 / 4 / 8 clients each describing small / medium / large images (repeated images,
+new question each time); every request's time to first token was lower too:
+
+| | oMLX | **BozenAI** |
+|---|---|---|
+| Qwen3.8-Flash-Next | 117 / 150 / 161 / 204 tok/s | **146 / 180 / 234 / 277 tok/s** |
+| Qwen3.8-27B | 83 / 131 / 184 / 223 tok/s | **97 / 153 / 215 / 240 tok/s** |
+| Inkling-2-Mini | 114 / 125 / 165 / 242 tok/s | **124 / 182 / 244 / 287 tok/s** |
+
 ### Image requests (repeated image, new question each time)
 
 | | oMLX TTFT (small / medium / large image) | **BozenAI TTFT** | decode oMLX / **BozenAI** |
@@ -291,7 +302,9 @@ crates/
 - **Concurrent requests.** `--concurrency N` switches to a separate batched kernel set (the single-user kernels are
   untouched): every active request's speculative rows go through one GPU pass, with per-request attention and state
   updates running side by side. Inkling-2-Mini also drafts for all requests in one pass and keeps its sliding-window
-  layers' KV in 2,048-row rings (about 2.5 GB per 64k-token slot instead of 13 GB).
+  layers' KV in 2,048-row rings (about 2.5 GB per 64k-token slot instead of 13 GB). Image requests join the batch
+  too: their prompt is prefilled as on the single-request path (with the prefix cache), and each sequence keeps its own
+  M-RoPE position table during the batched rounds.
 - **Vision.** A from-scratch Qwen3-VL vision tower (exact port of the reference image resizing, 2-D rotary, M-RoPE
   positions for the language model) on its own kernel set.
 - **Inkling-2-Mini.** The looped architecture runs on its own kernel set: expert weights in nvfp4/mxfp8 decoded on the
@@ -318,7 +331,6 @@ Details: [`bench/results/2026-11-28-long-reasoning.md`](bench/results/2026-11-28
 ## Limitations
 
 - Three model families so far: Qwen3.8-Flash-Next, Qwen3.8-27B and Inkling-2-Mini.
-- Concurrent serving (`--concurrency`) is text only; image requests need `serve` without it.
 - Tested on one machine (M5 Ultra, 256 GB).
 
 ## License

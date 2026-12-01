@@ -43,10 +43,12 @@ pub struct Slot {
     pub qdraft: bool,
     /// grid bound of this sequence's block scores (complete blocks upper bound) for the round being encoded
     pub nb_max: usize,
+    /// M-RoPE table of an image prompt (t/h/w positions, [len, delta]); None = text (the batch set's null table)
+    pub rope: Option<(Buffer, Buffer)>,
 }
 impl Slot {
     pub fn new(dev: &Device, cap: usize) -> Result<Self, String> {
-        Ok(Self { seq: SeqState::new(dev, cap)?, mkv: KvCache::new(dev, cap)?, sp: SpecCtrl::new(dev)?, sample: None, dsample: None, qdraft: false, nb_max: 0 })
+        Ok(Self { seq: SeqState::new(dev, cap)?, mkv: KvCache::new(dev, cap)?, sp: SpecCtrl::new(dev)?, sample: None, dsample: None, qdraft: false, nb_max: 0, rope: None })
     }
 }
 
@@ -81,7 +83,8 @@ const PART_ROW: usize = 24 * 16 * 258 * 4;
 
 /// Attention of one decoder (or MTP) layer over the batch. `caches[b]`, `ctrls[b]`, `nbm[b]` belong to sequence b (rows b*r..).
 #[allow(clippy::too_many_arguments)]
-fn attn_b(w: &AttnWeights, k: &mut Kernels, p: &Pass, r: usize, x: View, sc: &Scratch, caches: &[&KvCache], ctrls: &[&Buffer], nbm: &[usize], part: &Buffer, out: View) -> Result<(), String> {
+fn attn_b(w: &AttnWeights, k: &mut Kernels, p: &Pass, r: usize, x: View, sc: &Scratch, caches: &[&KvCache], ctrls: &[&Buffer], nbm: &[usize], part: &Buffer, out: View,
+          ropes: &[&Option<(Buffer, Buffer)>]) -> Result<(), String> {
     let b = caches.len();
     let t = b * r;
     let a = &sc.attn;
@@ -93,12 +96,14 @@ fn attn_b(w: &AttnWeights, k: &mut Kernels, p: &Pass, r: usize, x: View, sc: &Sc
     p.barrier();
     for s in 0..b {
         let c = caches[s]; let row = s * r;
+        k.set_rope(ropes[s].clone());   // this sequence's rotary positions (image prompts: M-RoPE table)
         k.attn_prep_ex(p, r, c.cap, 0, at(&a.qproj, row * QPROJ_ROW), at(&a.kproj, row * KVPROJ_ROW), at(&a.vproj, row * KVPROJ_ROW), w.q_norm, w.k_norm,
                        at(&a.q, row * Q_ROW), v(&c.k), v(&c.v), Some(v(ctrls[s])))?;
         k.idx_prep_ex(p, r, 0, at(&a.idx_qk, row * IDXQK_ROW), w.idx.q_ln, at(&a.idx_q, row * IDXQ_ROW), v(&c.idx.raw), Some(v(ctrls[s])))?;
     }
     p.barrier();
-    for s in 0..b { k.idx_pool_ctrl(p, r, v(&caches[s].idx.raw), w.idx.k_ln, v(&caches[s].idx.pooled), v(ctrls[s]))?; }
+    for s in 0..b { k.set_rope(ropes[s].clone()); k.idx_pool_ctrl(p, r, v(&caches[s].idx.raw), w.idx.k_ln, v(&caches[s].idx.pooled), v(ctrls[s]))?; }
+    k.set_rope(None);
     p.barrier();
     let dense: Vec<bool> = nbm.iter().map(|&n| n <= IDX_BUDGET_BLOCKS).collect();
     if dense.iter().any(|d| !d) {
@@ -215,7 +220,8 @@ impl Model<'_> {
                 let caches: Vec<&KvCache> = slots.iter().map(|s| &s.seq.kv[li / 4]).collect();
                 let ctrls: Vec<&Buffer> = slots.iter().map(|s| &s.sp.ctrl).collect();
                 let nbm: Vec<usize> = slots.iter().map(|s| s.nb_max).collect();
-                attn_b(w, k, p, r, mixed, sc, &caches, &ctrls, &nbm, &bs.part, branch)?
+                let ropes: Vec<&Option<(Buffer, Buffer)>> = slots.iter().map(|s| &s.rope).collect();
+                attn_b(w, k, p, r, mixed, sc, &caches, &ctrls, &nbm, &bs.part, branch, &ropes)?
             }
         }
         if !skip("hc") { l.mlp_hc.mix_pending_src_f(k, p, t, hid, Pending::Branch(branch), injw, &sc.hc, mixed, Some(injw), hcf)?; }
@@ -344,7 +350,8 @@ impl Model<'_> {
         let (hid, mixed, injw, branch) = (v(&ms.hidden), v(&ms.mixed), v(&ms.injw), v(&ms.branch));
         let hcf = t <= hc_fused_max();
         mtp.attn_hc.mix_with(k, p, t, hid, &ms.hc, mixed, Some(injw), hcf)?;
-        attn_b(&mtp.attn, k, p, r, mixed, ms, mkv, ctrls, nbm, &bs.mpart, branch)?;
+        let ropes: Vec<&Option<(Buffer, Buffer)>> = slots.iter().map(|s| &s.rope).collect();
+        attn_b(&mtp.attn, k, p, r, mixed, ms, mkv, ctrls, nbm, &bs.mpart, branch, &ropes)?;
         mtp.mlp_hc.mix_pending_src_f(k, p, t, hid, Pending::Branch(branch), injw, &ms.hc, mixed, Some(injw), hcf)?;
         mtp.moe.forward_path(k, p, t, mixed, &ms.moe, branch, false, true, false)?;
         inject(k, p, t, branch, hid, injw, hid)?;
