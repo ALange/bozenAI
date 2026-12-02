@@ -26,12 +26,12 @@ top_p = 0.95
 top_k = 20            # 1..64 keeps speculative decoding on
 
 [serve]
-host = "127.0.0.1"
+host = "0.0.0.0"
 port = 8080
 ctx = 524288          # maximum prompt + completion tokens (tested to 1M: needle retrieval and NLL hold; ~25 KB of KV per token)
 thinking = false      # <think> reasoning before the answer
 reasoning_format = "separate"  # separate reasoning_content field or inline <think> tags
-max_tokens = 1024     # when a request does not set max_tokens
+max_tokens = 32768     # when a request does not set max_tokens
 prefix_cache_gb = 24  # prompt prefix cache (repeated system prompts / chat history); 0 disables
 concurrency = 1       # sequences decoded together (1..8); >1 uses the batched kernel set
 slot_ctx = 65536      # with concurrency > 1: context of each sequence slot (memory ~ concurrency x slot_ctx x 25 KB)
