@@ -39,6 +39,9 @@ pub struct InkSlot {
     max_tokens: usize,
 }
 
+/// An admission being prefilled slice by slice (`admit_begin` / `admit_advance`).
+struct Admit { si: usize, ids: Vec<u32>, max_tokens: usize, sampler: Option<Sampler>, task: super::PrefillTask }
+
 pub struct InkBatch {
     pub kb: Kernels,
     stage: super::dspark::DStage,
@@ -53,6 +56,7 @@ pub struct InkBatch {
     /// measured round wall time (ms) by [sequences][depth] (EMA)
     cost: Vec<Vec<f64>>,
     timing: bool,
+    admit: Option<Admit>,
 }
 
 fn at(b: &Buffer, off: usize) -> View<'_> { View { buf: b, offset: off } }
@@ -79,6 +83,7 @@ impl InkBatch {
             slots, active: Vec::new(), free: (0..n).rev().collect(),
             prefix: prefix::PrefixCache::default(), cap, cost,
             timing: std::env::var("BOZEN_TIMING").is_ok(),
+            admit: None,
         })
     }
     pub fn slots(&self) -> usize { self.slots.len() }
@@ -94,6 +99,20 @@ impl InkBatch {
     /// `admit` with image features: (feature rows, placeholder positions, prefix-cache key, cache boundary).
     pub fn admit_vis(&mut self, model: &Model<'static>, psc: &Scratch, ids: &[u32], max_tokens: usize, sampling: Option<(f32, f32, u32, u32)>,
                      vis: Option<(Buffer, Vec<u32>, Vec<u32>, Option<usize>)>) -> Result<(usize, Option<u32>, Vec<SlotOut>), String> {
+        self.admit_begin(ids, max_tokens, sampling, vis)?;
+        loop {
+            let p = self.admit_advance(model, psc, usize::MAX)?;
+            if let Some((si, first)) = p.done { return Ok((si, first, p.outs)); }
+        }
+    }
+
+    pub fn admitting(&self) -> bool { self.admit.is_some() }
+
+    /// Start an admission: reserve a slot, restore the longest cached prefix, plan the prefill. `admit_advance` then prefills
+    /// the rest a slice at a time and finishes the slot.
+    pub fn admit_begin(&mut self, ids: &[u32], max_tokens: usize, sampling: Option<(f32, f32, u32, u32)>,
+                       vis: Option<(Buffer, Vec<u32>, Vec<u32>, Option<usize>)>) -> Result<(), String> {
+        if self.admit.is_some() { return Err("an admission is already in progress".into()); }
         if ids.is_empty() { return Err("empty prompt".into()); }
         if ids.len() + max_tokens + MAX_DEPTH + 8 > self.cap {
             return Err(format!("prompt of {} tokens plus max_tokens exceeds the per-slot context of {}", ids.len(), self.cap));
@@ -107,11 +126,30 @@ impl InkBatch {
             .filter(|x| x.temp > 0.0 && x.top_k != 1);
         if let Some(x) = sampler.as_mut() { x.top_k = if x.top_k == 0 { 32 } else { x.top_k.min(32) }; }
         std::mem::swap(&mut self.prefix, &mut s.st.prefix);
-        let r = prefill(model, Some(&mut s.ds), &mut self.kb, psc, &mut s.st, ids, sampler.is_none());
+        let task = super::prefill_begin(Some(&mut s.ds), &mut s.st, ids, sampler.is_none());
         std::mem::swap(&mut self.prefix, &mut s.st.prefix);
+        s.st.key = None; s.st.boundary = None;
+        self.admit = Some(Admit { si, ids: ids.to_vec(), max_tokens, sampler, task });
+        Ok(())
+    }
+
+    /// Prefill up to `max_rows` more prompt rows of the admission in progress (`usize::MAX`: everything left in whole chunks, the
+    /// original single-call behaviour). When the prompt is complete the first token is picked and the slot joins the batch.
+    pub fn admit_advance(&mut self, model: &Model<'static>, psc: &Scratch, max_rows: usize) -> Result<crate::engine::AdmitProgress, String> {
+        let mut t = self.admit.take().ok_or("no admission in progress")?;
+        let si = t.si;
+        let s = &mut self.slots[si];
+        std::mem::swap(&mut self.prefix, &mut s.st.prefix);
+        let r = super::prefill_advance(model, Some(&mut s.ds), &mut self.kb, psc, &mut s.st, &t.ids, &mut t.task, max_rows);
+        std::mem::swap(&mut self.prefix, &mut s.st.prefix);
+        let finished = match r {
+            Ok(f) => f,
+            Err(e) => { s.st.vis = None; s.st.key = None; s.st.boundary = None; self.free.push(si); return Err(e); }
+        };
+        if !finished { self.admit = Some(t); return Ok(crate::engine::AdmitProgress { outs: vec![], done: None }); }
         s.st.vis = None; s.st.key = None; s.st.boundary = None;
-        let last_rows = match r { Ok(x) => x, Err(e) => { self.free.push(si); return Err(e); } };
-        let row = logit_row(last_rows);
+        let (max_tokens, mut sampler) = (t.max_tokens, t.sampler);
+        let row = logit_row(t.task.last_rows);
         let first = match sampler.as_mut() {
             Some(smp) => {
                 let bytes = metal_rt::read_bytes(&psc.logits_sliced, (row + 1) * UNPADDED * 2);
@@ -124,9 +162,10 @@ impl InkBatch {
         s.next = first; s.pending = 0; s.undo = None; s.row0 = 0;
         s.pacc = [0.6, 0.55, 0.5, 0.5, 0.45, 0.45, 0.4];
         s.n_gen = 1; s.max_tokens = max_tokens;
-        if first == EOS { self.free.push(si); return Ok((si, None, Vec::new())); }
+        let done = |d: Option<u32>| Ok(crate::engine::AdmitProgress { outs: vec![], done: Some((si, d)) });
+        if first == EOS { self.free.push(si); return done(None); }
         if s.n_gen >= max_tokens { self.free.push(si); } else { self.active.push(si); }
-        Ok((si, Some(first), Vec::new()))
+        done(Some(first))
     }
 
     /// One round for every active sequence; tokens produced per slot.

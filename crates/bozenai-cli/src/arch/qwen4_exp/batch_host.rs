@@ -32,6 +32,27 @@ struct Run {
     in_flight: usize,
 }
 
+/// An admission being prefilled slice by slice (`admit_begin` / `admit_advance`).
+struct Admit {
+    si: usize,
+    ids: Vec<u32>,
+    key: Vec<u32>,
+    max_tokens: usize,
+    sampling: Option<(f32, f32, u32, u32)>,
+    is_vis: bool,
+    draft_buf: metal_rt::Buffer,
+    mids: metal_rt::Buffer,
+    use_pc: bool,
+    snaps: Vec<Arc<prefix::StateSnap>>,
+    /// end of each prefill segment (snapshot / cache boundaries) and the index of the current one
+    bounds: Vec<usize>,
+    bi: usize,
+    pos: usize,
+    bonus: u32,
+    last_rows: usize,
+    drafts: Vec<u32>,
+}
+
 pub struct BatchState {
     pub kb: Kernels,
     bs: BatchScratch,
@@ -44,6 +65,7 @@ pub struct BatchState {
     depth: usize,
     pub cap: usize,
     eos: [u32; 2],
+    admit: Option<Admit>,
 }
 
 pub use crate::engine::SlotOut;
@@ -59,7 +81,7 @@ impl BatchState {
         let slots = (0..n).map(|_| Slot::new(dev, cap)).collect::<Result<Vec<_>, _>>()?;
         let eos = if std::env::var("BOZEN_IGNORE_EOS").is_ok() { [u32::MAX, u32::MAX - 1] } else { EOS };
         Ok(Self { kb, bs: BatchScratch::new(dev, dn)?, slots, free: (0..n).rev().collect(), runs: vec![], pend: VecDeque::new(), gpu: m.table.gpu(dev)?,
-                  ema: 0.5, depth: 2, cap, eos })
+                  ema: 0.5, depth: 2, cap, eos, admit: None })
     }
     pub fn slots(&self) -> usize { self.slots.len() }
     pub fn active(&self) -> usize { self.runs.len() }
@@ -84,25 +106,41 @@ impl BatchState {
     /// single-sequence image request; the slot keeps the M-RoPE table for its rounds on the batch set.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn admit_vis(&mut self, m: &Model, mtp: &Mtp, sc: &Scratch, ms: &mut MtpState, ids: &[u32], max_tokens: usize, sampling: Option<(f32, f32, u32, u32)>,
-                     vis: Option<(&mut Kernels, std::rc::Rc<model::VisEmbed>, (metal_rt::Buffer, metal_rt::Buffer), Vec<u32>)>)
+                     mut vis: Option<(&mut Kernels, std::rc::Rc<model::VisEmbed>, (metal_rt::Buffer, metal_rt::Buffer), Vec<u32>)>)
         -> Result<(usize, Option<u32>, Vec<SlotOut>), String> {
+        let mut outs = self.admit_begin(m, sc, ms, ids, max_tokens, sampling, vis.take().map(|(_, e, r, k)| (e, r, k)))?;
+        loop {
+            let (vk, rows) = (vis.as_mut().map(|v| &mut *v.0), usize::MAX);
+            let p = self.admit_advance(m, mtp, sc, ms, vk, rows)?;
+            outs.extend(p.outs);
+            if let Some((si, first)) = p.done { return Ok((si, first, outs)); }
+        }
+    }
+
+    pub fn admitting(&self) -> bool { self.admit.is_some() }
+    pub fn admit_is_vis(&self) -> bool { self.admit.as_ref().is_some_and(|a| a.is_vis) }
+
+    /// Start an admission: drain the pipeline, reserve a slot, restore the longest cached prefix and plan the prefill segments.
+    /// `admit_advance` then prefills them (a slice at a time) and finishes the slot. Returns the tokens produced while draining.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn admit_begin(&mut self, _m: &Model, sc: &Scratch, ms: &mut MtpState, ids: &[u32], max_tokens: usize, sampling: Option<(f32, f32, u32, u32)>,
+                       vis: Option<(std::rc::Rc<model::VisEmbed>, (metal_rt::Buffer, metal_rt::Buffer), Vec<u32>)>)
+        -> Result<Vec<SlotOut>, String> {
+        if self.admit.is_some() { return Err("an admission is already in progress".into()); }
         let drained = self.drain()?;
         let si = self.free.pop().ok_or("no free slot")?;
         let depth_max = 3usize;
         if ids.len() + max_tokens + (depth_max + 1) * GROUP * (PDEPTH + 2) + 8 >= self.cap { self.free.push(si); return Err(format!("prompt of {} tokens plus max_tokens exceeds the per-slot context of {}", ids.len(), self.cap)); }
-        let (k, rope, emb, key): (&mut Kernels, _, _, Vec<u32>) = match vis {
-            Some((kv, emb, rope, key)) => { kv.set_rope(Some(rope.clone())); (kv, Some(rope), Some(emb), key) }
-            None => (&mut self.kb, None, None, ids.to_vec()),
-        };
+        let (rope, emb, key) = match vis { Some((emb, rope, key)) => (Some(rope), Some(emb), key), None => (None, None, ids.to_vec()) };
         let is_vis = rope.is_some();
-        let dev = k.dev.clone();
+        let dev = self.kb.dev.clone();
         let slot = &mut self.slots[si];
         slot.seq.reset();
         slot.seq.vis = emb;   // image features replace the pad embeddings of the prompt chunks
         slot.rope = rope;
         slot.mkv.len = 0;
         std::mem::swap(&mut ms.kv, &mut slot.mkv);   // the shared MTP work state runs on this slot's MTP cache
-        let res = (|| -> Result<(u32, Vec<u32>, Vec<Arc<prefix::StateSnap>>), String> {
+        let res = (|| -> Result<Admit, String> {
             let seq = &mut slot.seq;
             let draft_buf = dev.alloc(16)?;
             let mids = dev.alloc(sc.max_t.max(2048) * 4 + 64)?;
@@ -114,47 +152,88 @@ impl BatchState {
             let rem = ids.len() - start;
             let nseg = rem.div_ceil(chunk).max(1);
             let chunk = rem.div_ceil(nseg).div_ceil(64).saturating_mul(64).min(chunk).max(64);
-            let (mut bonus, mut last_rows, mut pos) = (0u32, 1usize, start);
             // image prompts: a segment (and cache) boundary right after the last image pad, as the single-sequence path
             let img_end = seq.vis.as_ref().and_then(|v| v.abs.last()).map(|&l| l + 1).filter(|&b| use_pc && b > start && b < ids.len());
-            while pos < ids.len() {
+            let mut bounds: Vec<usize> = Vec::new();
+            { let mut pos = start; while pos < ids.len() {
                 let mut end = (pos + chunk).min(ids.len());
                 if let Some(b) = img_end { if b > pos && b < end { end = b; } }
-                let c = &ids[pos..end];
-                let last = end == ids.len();
-                if last { last_rows = c.len(); }
-                bonus = m.forward_opt(k, c, sc, seq, None, last)?;
-                if last { if let Some((temp, top_p, top_k, seed)) = sampling {
+                bounds.push(end); pos = end; } }
+            Ok(Admit { si, ids: ids.to_vec(), key: key.clone(), max_tokens, sampling, is_vis, draft_buf, mids, use_pc, snaps, bounds, bi: 0, pos: start,
+                       bonus: 0, last_rows: 1, drafts: vec![] })
+        })();
+        std::mem::swap(&mut ms.kv, &mut slot.mkv);
+        match res {
+            Ok(t) => { self.admit = Some(t); Ok(drained) }
+            Err(e) => { slot.seq.vis = None; self.free.push(si); Err(e) }
+        }
+    }
+
+    /// Prefill up to `max_rows` more prompt rows of the admission in progress (a whole segment at a time when `max_rows` is
+    /// `usize::MAX`: the original single-call behaviour), draining the pipeline first. When the prompt is complete the slot is
+    /// finished and joins the running set.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_advance(&mut self, m: &Model, mtp: &Mtp, sc: &Scratch, ms: &mut MtpState, vis_k: Option<&mut Kernels>, max_rows: usize)
+        -> Result<crate::engine::AdmitProgress, String> {
+        let mut outs = self.drain()?;
+        let mut t = self.admit.take().ok_or("no admission in progress")?;
+        let si = t.si;
+        let is_vis = t.is_vis;
+        let k: &mut Kernels = match vis_k { Some(kv) => { kv.set_rope(self.slots[si].rope.clone()); kv } None => &mut self.kb };
+        let slot = &mut self.slots[si];
+        std::mem::swap(&mut ms.kv, &mut slot.mkv);
+        let res = (|| -> Result<bool, String> {
+            let seq = &mut slot.seq;
+            let len = t.ids.len();
+            let slice = if max_rows == usize::MAX { usize::MAX } else { (max_rows / 64 * 64).max(64) };
+            while t.pos < len {
+                let seg_end = t.bounds[t.bi];
+                let end = if slice == usize::MAX { seg_end } else { (t.pos + slice).min(seg_end) };
+                let c = &t.ids[t.pos..end];
+                let last = end == len;
+                if last { t.last_rows = c.len(); }
+                t.bonus = m.forward_opt(k, c, sc, seq, None, last)?;
+                if last { if let Some((temp, top_p, top_k, seed)) = t.sampling {
                     let mut smp = Sampler { temp, top_k: top_k as usize, top_p, rng: (seed as u64) << 1 | 1 };
-                    bonus = smp.sample(metal_rt::read_bytes(&sc.logits, model::VOCAB * 2));
+                    t.bonus = smp.sample(metal_rt::read_bytes(&sc.logits, model::VOCAB * 2));
                 } }
-                let mut shifted: Vec<u32> = ids[pos + 1..end].to_vec();
-                shifted.push(if last { bonus } else { ids[end] });
-                unsafe { std::ptr::copy_nonoverlapping(shifted.as_ptr(), metal_rt::contents_ptr(&mids) as *mut u32, shifted.len()) };
+                let mut shifted: Vec<u32> = t.ids[t.pos + 1..end].to_vec();
+                shifted.push(if last { t.bonus } else { t.ids[end] });
+                unsafe { std::ptr::copy_nonoverlapping(shifted.as_ptr(), metal_rt::contents_ptr(&t.mids) as *mut u32, shifted.len()) };
                 let p = k.begin()?;
-                mtp.forward(m, k, &p, c.len(), v(&mids), v(&sc.hidden), ms, if last { Some(v(&draft_buf)) } else { None })?;
+                mtp.forward(m, k, &p, c.len(), v(&t.mids), v(&sc.hidden), ms, if last { Some(v(&t.draft_buf)) } else { None })?;
                 p.finish()?;
-                if use_pc { snaps.push(Arc::new(prefix::snap_state(seq, end))); }
-                pos = end;
+                if end == seg_end {
+                    if t.use_pc { t.snaps.push(Arc::new(prefix::snap_state(seq, end))); }
+                    t.bi += 1;
+                }
+                t.pos = end;
+                if slice != usize::MAX && t.pos < len { return Ok(false); }   // yield: the server decodes the other sequences now
             }
             // initial chained drafts d1..d3 (greedy, one-hot q)
-            let mut drafts = vec![unsafe { *(metal_rt::contents_ptr(&draft_buf) as *const u32) }];
-            for j in 1..depth_max {
-                unsafe { *(metal_rt::contents_ptr(&mids) as *mut u32) = drafts[j - 1]; }
+            let mut drafts = vec![unsafe { *(metal_rt::contents_ptr(&t.draft_buf) as *const u32) }];
+            for j in 1..3usize {
+                unsafe { *(metal_rt::contents_ptr(&t.mids) as *mut u32) = drafts[j - 1]; }
                 let hb = ms.sc.hidden.clone();
-                let hin = View { buf: &hb, offset: if j == 1 { (last_rows - 1) * 4 * 2560 * 2 } else { 0 } };
+                let hin = View { buf: &hb, offset: if j == 1 { (t.last_rows - 1) * 4 * 2560 * 2 } else { 0 } };
                 let p = k.begin()?;
-                mtp.forward(m, k, &p, 1, v(&mids), hin, ms, Some(v(&draft_buf)))?;
+                mtp.forward(m, k, &p, 1, v(&t.mids), hin, ms, Some(v(&t.draft_buf)))?;
                 p.finish()?;
-                drafts.push(unsafe { *(metal_rt::contents_ptr(&draft_buf) as *const u32) });
+                drafts.push(unsafe { *(metal_rt::contents_ptr(&t.draft_buf) as *const u32) });
             }
-            slot.sp.init_n(ids.len(), bonus, &drafts, seq.ple.ctx);
-            Ok((bonus, drafts, snaps))
+            slot.sp.init_n(len, t.bonus, &drafts, seq.ple.ctx);
+            t.drafts = drafts;
+            Ok(true)
         })();
         std::mem::swap(&mut ms.kv, &mut slot.mkv);
         if is_vis { k.set_rope(None); }
+        let finished = match res {
+            Ok(f) => f,
+            Err(e) => { slot.seq.vis = None; self.free.push(si); return Err(e); }
+        };
+        if !finished { self.admit = Some(t); return Ok(crate::engine::AdmitProgress { outs, done: None }); }
         slot.seq.vis = None;
-        let (bonus, drafts, snaps) = match res { Ok(x) => x, Err(e) => { self.free.push(si); return Err(e); } };
+        let Admit { key, max_tokens, sampling, snaps, bonus, drafts, .. } = t;
         // per-sequence sampling setup (as in spec_generate)
         let dtemp: f32 = std::env::var("BOZEN_DRAFT_TEMP").ok().and_then(|v| v.parse().ok()).unwrap_or(sampling.map(|x| x.0).unwrap_or(1.0));
         let qdraft = sampling.is_some() && mtp.draft.is_some() && dtemp > 0.0 && std::env::var("BOZEN_GREEDY_DRAFTS").is_err();
@@ -164,11 +243,11 @@ impl BatchState {
         if qdraft { slot.sp.init_q_onehot(&drafts); }
         if self.eos.contains(&bonus) || max_tokens == 0 {
             self.release(si, &key, bonus, snaps);
-            return Ok((si, None, drained));
+            return Ok(crate::engine::AdmitProgress { outs, done: Some((si, None)) });
         }
         self.runs.push(Run { slot: si, ids: key, bonus, snaps, n_out: 1, max_tokens, enq: 0, done_rounds: 0, stopped: max_tokens <= 1, in_flight: 0 });
-        if max_tokens <= 1 { let mut d = drained; d.extend(self.retire()?); return Ok((si, Some(bonus), d)); }
-        Ok((si, Some(bonus), drained))
+        if max_tokens <= 1 { outs.extend(self.retire()?); }
+        Ok(crate::engine::AdmitProgress { outs, done: Some((si, Some(bonus))) })
     }
 
     fn release(&mut self, si: usize, ids: &[u32], next: u32, snaps: Vec<Arc<prefix::StateSnap>>) {

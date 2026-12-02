@@ -790,6 +790,16 @@ impl<'a> Model<'a> {
 /// (one chunk ends at the cache boundary, where the state is stored), and projects the draft context for the newest
 /// positions (of the prompt, and of the boundary, so a stored ring serves any later prompt). Returns the last chunk's rows.
 fn prefill<'a>(model: &Model<'a>, mut ds: Option<&mut dspark::DSpark<'a>>, k: &mut Kernels, sc: &Scratch, st: &mut State, ids: &[u32], picks: bool) -> Result<usize, String> {
+    let mut task = prefill_begin(ds.as_deref_mut(), st, ids, picks);
+    while !prefill_advance(model, ds.as_deref_mut(), k, sc, st, ids, &mut task, usize::MAX)? {}
+    Ok(task.last_rows)
+}
+
+/// A prompt prefill that can be run a slice at a time (`prefill_advance`): the batched server decodes the other sequences between slices.
+pub struct PrefillTask { key: Vec<u32>, bnd: Option<usize>, keep_from: usize, pos: usize, pub last_rows: usize, chunk: usize, picks: bool }
+
+/// Restore the longest cached prefix (`st.prefix`) and plan the prefill of the rest.
+fn prefill_begin<'a>(mut ds: Option<&mut dspark::DSpark<'a>>, st: &mut State, ids: &[u32], picks: bool) -> PrefillTask {
     let n = ids.len();
     let key: Vec<u32> = st.key.clone().filter(|kk| kk.len() == n).unwrap_or_else(|| ids.to_vec());
     let bnd = st.boundary.or_else(|| { let b = ((n - 1) / 2048) * 2048; (b >= 2048).then_some(b) }).filter(|&b| b > 0 && b < n);
@@ -802,34 +812,51 @@ fn prefill<'a>(model: &Model<'a>, mut ds: Option<&mut dspark::DSpark<'a>>, k: &m
         if let Some(d) = ds.as_mut() { d.fed = b; }
         start = b;
     }
+    st.prefix = cache;
     crate::engine::LAST_CACHED.store(start, std::sync::atomic::Ordering::Relaxed);
     let keep_from = n.min(bnd.unwrap_or(n)).saturating_sub(1024);
-    let (mut pos, mut last_rows) = (start, 1usize);
     let chunk = if st.ring() { prefill_chunk().min(RING_CHUNK) } else { prefill_chunk() };
-    while pos < n {
-        let mut end = (pos + chunk).min(n);
-        if let Some(b) = bnd { if pos < b && end > b { end = b; } }
-        let c = &ids[pos..end];
-        model.forward_rows_ex(k, sc, st, c, picks && end == n)?;
-        if let Some(d) = ds.as_mut() {
-            let first = keep_from.saturating_sub(pos).min(c.len());
-            d.skip(first);
-            if first < c.len() {
-                let p = k.begin()?;
-                let mut r = first;
-                while r < c.len() { let m = (c.len() - r).min(ik::MAX_ROWS); d.context(k, &p, sc, r, m)?; r += m; }
-                p.finish()?;
+    PrefillTask { key, bnd, keep_from, pos: start, last_rows: 1, chunk, picks }
+}
+
+/// Prefill up to `max_rows` more rows (a whole chunk at a time when `usize::MAX`, the original single-call behaviour).
+/// Returns true when the whole prompt is done.
+#[allow(clippy::too_many_arguments)]
+fn prefill_advance<'a>(model: &Model<'a>, mut ds: Option<&mut dspark::DSpark<'a>>, k: &mut Kernels, sc: &Scratch, st: &mut State, ids: &[u32],
+                       t: &mut PrefillTask, max_rows: usize) -> Result<bool, String> {
+    let n = ids.len();
+    let chunk = if max_rows == usize::MAX { t.chunk } else { t.chunk.min(max_rows.max(1)) };
+    let mut cache = std::mem::take(&mut st.prefix);
+    let r = (|| -> Result<(), String> {
+        while t.pos < n {
+            let pos = t.pos;
+            let mut end = (pos + chunk).min(n);
+            if let Some(b) = t.bnd { if pos < b && end > b { end = b; } }
+            let c = &ids[pos..end];
+            model.forward_rows_ex(k, sc, st, c, t.picks && end == n)?;
+            if let Some(d) = ds.as_mut() {
+                let first = t.keep_from.saturating_sub(pos).min(c.len());
+                d.skip(first);
+                if first < c.len() {
+                    let p = k.begin()?;
+                    let mut r = first;
+                    while r < c.len() { let m = (c.len() - r).min(ik::MAX_ROWS); d.context(k, &p, sc, r, m)?; r += m; }
+                    p.finish()?;
+                }
             }
+            t.last_rows = c.len();
+            if Some(end) == t.bnd && cache.enabled && !cache.has(&t.key[..end]) {
+                let ring = ds.as_ref().map(|d| d.ring());
+                cache.insert(&t.key[..end], st, ring.as_ref().map(|(r, w)| (&r[..], w)));
+            }
+            t.pos = end;
+            if max_rows != usize::MAX { break; }   // one slice per call: the server decodes the other sequences now
         }
-        last_rows = c.len();
-        if Some(end) == bnd && cache.enabled && !cache.has(&key[..end]) {
-            let ring = ds.as_ref().map(|d| d.ring());
-            cache.insert(&key[..end], st, ring.as_ref().map(|(r, w)| (&r[..], w)));
-        }
-        pos = end;
-    }
+        Ok(())
+    })();
     st.prefix = cache;
-    Ok(last_rows)
+    r?;
+    Ok(t.pos >= n)
 }
 
 /// Prompt chunk rows: BOZEN_INK_CHUNK, default the GEMM prefill chunk.

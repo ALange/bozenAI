@@ -133,62 +133,112 @@ fn batch_loop(engine: &mut dyn engine::Engine, tk: &tokenizer::Tokenizer, ctx: u
             if o.done { finish(live.remove(i)); }
         }
     };
+    // Chunked admission: a new prompt is prefilled in slices while other sequences are decoding, with a decode step between slices,
+    // so a long prompt no longer freezes the running requests. The slice size adapts to the measured prefill rate so every slice
+    // takes about BOZEN_ADMIT_SLICE_MS (default 500 ms: the longest pause a decoding request sees is about that plus one decode
+    // step); BOZEN_ADMIT_ROWS fixes it instead. With nothing else running the prompt is prefilled in one go exactly as before.
+    let fixed_rows: Option<usize> = std::env::var("BOZEN_ADMIT_ROWS").ok().and_then(|v| v.parse().ok()).map(|r: usize| r.max(64));
+    let slice_ms: f64 = std::env::var("BOZEN_ADMIT_SLICE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(500.0);
+    let admit_ms: u128 = std::env::var("BOZEN_ADMIT_DECODE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+    let mut admit_rows: usize = fixed_rows.unwrap_or(2048);
+    let chunked = engine.batch_chunked_admit();
+    struct Admitting { job: Job, prompt: usize, started: Instant }
+    let mut admitting: Option<Admitting> = None;
+    // a prompt is fully prefilled: first token out, the request joins the running set
+    let complete = |live: &mut Vec<Live>, job: Job, slot: usize, first: Option<u32>, prompt: usize, started: Instant| {
+        let prefill = started.elapsed().as_secs_f64();
+        let cached = engine::LAST_CACHED.load(std::sync::atomic::Ordering::Relaxed);
+        let mut l = Live { job, slot, prompt, n: 0, started, first: None, prefill, cached };
+        match first {
+            Some(t) => {
+                l.first = Some(prefill);
+                metrics::first_token(&l.job.id, prefill, cached);
+                metrics::tokens(&l.job.id, 1);
+                l.n = 1; let _ = l.job.reply.send(Event::Token(t));
+                if l.n >= l.job.max_tokens { finish(l); } else { live.push(l); }
+            }
+            None => finish(l),
+        }
+    };
+    let fail = |job: &Job, e: String| { eprintln!("admission error: {e}"); metrics::failed(&job.id); let _ = job.reply.send(Event::Error("500 Internal Server Error", e)); };
     loop {
-        // admit as many queued requests as there are free slots (block only when nothing is running)
-        while engine.batch_has_free() {
-            let mut job = if live.is_empty() { match rx.recv() { Ok(j) => j, Err(_) => return Ok(()) } } else { match rx.try_recv() { Ok(j) => j, Err(_) => break } };
-            metrics::dequeued();
-            let refs: Vec<(&str, &str)> = job.msgs.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect();
-            let prompt = engine.render(&refs, job.think, job.effort);
-            let open = reasoning::prompt_opens_thinking(&prompt);
-            let chan = reasoning::prompt_uses_channels(&prompt);
-            let mut ids = tk.encode(&prompt);
-            if !job.images.is_empty() {
-                // each image placeholder becomes the image's pad tokens (as on the single-sequence path)
-                let pad = engine.image_token().unwrap_or(u32::MAX);
-                match crate::vision::expand_pads(&ids, pad, &job.images.iter().map(|i| i.n_tokens).collect::<Vec<_>>()) {
-                    Ok(x) => ids = x,
-                    Err(e) => { let _ = job.reply.send(Event::Error("400 Bad Request", e)); metrics::failed(&job.id); continue; }
-                }
-            }
-            if ids.len() + job.max_tokens + 64 > ctx {
-                let _ = job.reply.send(Event::Error("400 Bad Request", format!("prompt of {} tokens plus max_tokens exceeds the per-slot context of {ctx}", ids.len())));
-                metrics::failed(&job.id); continue;
-            }
-            let _ = job.reply.send(Event::Started { prompt_tokens: ids.len(), open, chan });
-            let started = Instant::now();
-            metrics::begin(&job.id, ids.len(), job.max_tokens, started.duration_since(job.arrived).as_secs_f64());
-            engine::LAST_CACHED.store(0, std::sync::atomic::Ordering::Relaxed);
-            let admitted = if job.images.is_empty() { engine.batch_admit(&ids, job.max_tokens, job.sampling) }
-                           else { let images = std::mem::take(&mut job.images); engine.batch_admit_vision(&ids, &images, job.max_tokens, job.sampling) };
-            match admitted {
-                Ok((slot, first, outs)) => {
-                    dispatch(&mut live, outs);
-                    let prefill = started.elapsed().as_secs_f64();
-                    let cached = engine::LAST_CACHED.load(std::sync::atomic::Ordering::Relaxed);
-                    let mut l = Live { job, slot, prompt: ids.len(), n: 0, started, first: None, prefill, cached };
-                    match first {
-                        Some(t) => {
-                            l.first = Some(prefill);
-                            metrics::first_token(&l.job.id, prefill, cached);
-                            metrics::tokens(&l.job.id, 1);
-                            l.n = 1; let _ = l.job.reply.send(Event::Token(t));
-                            if l.n >= l.job.max_tokens { finish(l); } else { live.push(l); }
-                        }
-                        None => finish(l),
+        // 1. start admitting the next queued request (block only when nothing is running or being admitted)
+        if admitting.is_none() && engine.batch_has_free() {
+            let next = if live.is_empty() { match rx.recv() { Ok(j) => Some(j), Err(_) => return Ok(()) } } else { rx.try_recv().ok() };
+            if let Some(mut job) = next {
+                metrics::dequeued();
+                let refs: Vec<(&str, &str)> = job.msgs.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect();
+                let prompt = engine.render(&refs, job.think, job.effort);
+                let open = reasoning::prompt_opens_thinking(&prompt);
+                let chan = reasoning::prompt_uses_channels(&prompt);
+                let mut ids = tk.encode(&prompt);
+                let mut bad = None;
+                if !job.images.is_empty() {
+                    // each image placeholder becomes the image's pad tokens (as on the single-sequence path)
+                    let pad = engine.image_token().unwrap_or(u32::MAX);
+                    match crate::vision::expand_pads(&ids, pad, &job.images.iter().map(|i| i.n_tokens).collect::<Vec<_>>()) {
+                        Ok(x) => ids = x,
+                        Err(e) => bad = Some(e),
                     }
                 }
-                Err(e) => { eprintln!("admission error: {e}"); metrics::failed(&job.id); let _ = job.reply.send(Event::Error("500 Internal Server Error", e)); }
+                if bad.is_none() && ids.len() + job.max_tokens + 64 > ctx {
+                    bad = Some(format!("prompt of {} tokens plus max_tokens exceeds the per-slot context of {ctx}", ids.len()));
+                }
+                if let Some(e) = bad { let _ = job.reply.send(Event::Error("400 Bad Request", e)); metrics::failed(&job.id); continue; }
+                let _ = job.reply.send(Event::Started { prompt_tokens: ids.len(), open, chan });
+                let started = Instant::now();
+                metrics::begin(&job.id, ids.len(), job.max_tokens, started.duration_since(job.arrived).as_secs_f64());
+                engine::LAST_CACHED.store(0, std::sync::atomic::Ordering::Relaxed);
+                let images = std::mem::take(&mut job.images);
+                if chunked {
+                    match engine.batch_admit_begin(&ids, &images, job.max_tokens, job.sampling) {
+                        Ok(outs) => { dispatch(&mut live, outs); admitting = Some(Admitting { job, prompt: ids.len(), started }); }
+                        Err(e) => fail(&job, e),
+                    }
+                } else {
+                    let admitted = if images.is_empty() { engine.batch_admit(&ids, job.max_tokens, job.sampling) }
+                                   else { engine.batch_admit_vision(&ids, &images, job.max_tokens, job.sampling) };
+                    match admitted {
+                        Ok((slot, first, outs)) => { dispatch(&mut live, outs); complete(&mut live, job, slot, first, ids.len(), started); }
+                        Err(e) => fail(&job, e),
+                    }
+                }
             }
         }
-        if live.is_empty() { continue; }
-        match engine.batch_step() {
-            Ok(outs) => dispatch(&mut live, outs),
-            Err(e) => {
-                eprintln!("batched step error: {e}");
-                for l in live.drain(..) { metrics::failed(&l.job.id); let _ = l.job.reply.send(Event::Error("500 Internal Server Error", e.clone())); }
-                return Err(e);
+        // 2. prefill the next slice of the request being admitted (everything at once when nothing else is running)
+        if admitting.is_some() {
+            let rows = if live.is_empty() { usize::MAX } else { admit_rows };
+            let ts = Instant::now();
+            match engine.batch_admit_advance(rows) {
+                Ok(p) => {
+                    if rows != usize::MAX && p.done.is_none() && fixed_rows.is_none() {
+                        // aim the next slice at `slice_ms`; smoothed, 256..8192 rows
+                        let rate = rows as f64 / ts.elapsed().as_secs_f64().max(1e-3);
+                        let want = (rate * slice_ms / 1e3).clamp(256.0, 8192.0);
+                        admit_rows = ((admit_rows as f64 * 0.5 + want * 0.5) as usize) / 64 * 64;
+                    }
+                    dispatch(&mut live, p.outs);
+                    if let Some((slot, first)) = p.done {
+                        let a = admitting.take().unwrap();
+                        complete(&mut live, a.job, slot, first, a.prompt, a.started);
+                    }
+                }
+                Err(e) => { let a = admitting.take().unwrap(); fail(&a.job, e); }
             }
+        }
+        // 3. decode: one step, or - while a prompt is being admitted - steps for `admit_ms` before the next prefill slice
+        if live.is_empty() { continue; }
+        let t0 = Instant::now();
+        loop {
+            match engine.batch_step() {
+                Ok(outs) => dispatch(&mut live, outs),
+                Err(e) => {
+                    eprintln!("batched step error: {e}");
+                    for l in live.drain(..) { metrics::failed(&l.job.id); let _ = l.job.reply.send(Event::Error("500 Internal Server Error", e.clone())); }
+                    return Err(e);
+                }
+            }
+            if admitting.is_none() || live.is_empty() || t0.elapsed().as_millis() >= admit_ms { break; }
         }
     }
 }

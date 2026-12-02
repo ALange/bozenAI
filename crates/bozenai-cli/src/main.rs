@@ -4418,6 +4418,8 @@ fn help_for(cmd: &str) -> Option<&'static str> {
               [--temp T] [--top-p P] [--top-k K] [--concurrency N] [--no-calib]
   --concurrency N (2..8, Qwen3.8-Flash-Next and Qwen3.8-27B): decode up to N requests together on the batched kernel set; --ctx is then
   the context of each slot (default 65536; memory grows with N x ctx).
+  While a long prompt is prefilled, the other running requests keep decoding between prefill slices: BOZEN_ADMIT_SLICE_MS (default 500)
+  is the target length of a slice (adaptive), BOZEN_ADMIT_ROWS fixes the slice size, BOZEN_ADMIT_DECODE_MS (default 20) the decode time between slices.
   OpenAI-compatible server. Per-request fields override the defaults: temperature, top_p, top_k, seed, max_tokens,
   stream, chat_template_kwargs.enable_thinking. Config section: [serve].
   Live dashboard at http://HOST:PORT/ (JSON at /metrics, SSE at /metrics/stream). Requests queue while one runs.",

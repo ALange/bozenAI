@@ -48,6 +48,26 @@ pub struct QSlot {
     pc: Option<(Vec<u32>, u32, super::prefix::MtpKv, Vec<std::sync::Arc<super::prefix::StateSnap>>)>,
 }
 
+/// An admission being prefilled slice by slice (`admit_begin` / `admit_advance`).
+struct Admit {
+    si: usize,
+    ids: Vec<u32>,
+    key: Vec<u32>,
+    max_tokens: usize,
+    sampler: Option<Sampler>,
+    is_vis: bool,
+    next: Buffer,
+    use_pc: bool,
+    snaps: Vec<std::sync::Arc<super::prefix::StateSnap>>,
+    /// end of each prefill segment (snapshot / cache boundaries) and the index of the current one
+    bounds: Vec<usize>,
+    bi: usize,
+    pos: usize,
+    cur: u32,
+    /// first row of the last forward pass (its normed rows feed the MTP seed row)
+    last_start: usize,
+}
+
 pub struct Q35Batch {
     pub kb: Kernels,
     sc: Scratch,
@@ -61,6 +81,7 @@ pub struct Q35Batch {
     /// int4 kernels, a step to the tile GEMM above 8 rows)
     cost: Vec<f64>,
     depth: usize,
+    admit: Option<Admit>,
 }
 
 impl QSlot {
@@ -101,7 +122,7 @@ impl Q35Batch {
         let slots = (0..n).map(|_| QSlot::new(dev, cap)).collect::<Result<Vec<_>, _>>()?;
         Ok(Self { kb: Kernels::new_batch(dev.clone()), sc: Scratch::new(dev, MAX_T)?, logits: dev.alloc(MAX_T * VOCAB * 2)?, part: dev.alloc(MAX_B * PART_SEQ)?,
                   slots, active: vec![], free: (0..n).rev().collect(), cap,
-                  cost: (0..=MAX_T).map(|t| if t <= 8 { 21.0 + 1.1 * t as f64 } else { 48.0 + 0.8 * t as f64 }).collect(), depth: 2 })
+                  cost: (0..=MAX_T).map(|t| if t <= 8 { 21.0 + 1.1 * t as f64 } else { 48.0 + 0.8 * t as f64 }).collect(), depth: 2, admit: None })
     }
     pub fn slots(&self) -> usize { self.slots.len() }
     pub fn has_free(&self) -> bool { !self.free.is_empty() }
@@ -119,25 +140,42 @@ impl Q35Batch {
     /// the slot keeps the M-RoPE table for its decode rounds on the batch set.
     #[allow(clippy::too_many_arguments)]
     pub fn admit_vis(&mut self, m: &Model, mtp: &Mtp, psc: &Scratch, ids: &[u32], max_tokens: usize, sampling: Option<(f32, f32, u32, u32)>,
-                     vis: Option<(&mut Kernels, std::rc::Rc<super::model::VisEmbed>, (Buffer, Buffer), Vec<u32>)>)
+                     mut vis: Option<(&mut Kernels, std::rc::Rc<super::model::VisEmbed>, (Buffer, Buffer), Vec<u32>)>)
         -> Result<(usize, Option<u32>, Vec<SlotOut>), String> {
+        self.admit_begin(psc, ids, max_tokens, sampling, vis.take().map(|(_, e, r, k)| (e, r, k)))?;
+        loop {
+            let vk = vis.as_mut().map(|v| &mut *v.0);
+            let p = self.admit_advance(m, mtp, psc, vk, usize::MAX)?;
+            if let Some((si, first)) = p.done { return Ok((si, first, p.outs)); }
+        }
+    }
+
+    pub fn admitting(&self) -> bool { self.admit.is_some() }
+    pub fn admit_is_vis(&self) -> bool { self.admit.as_ref().is_some_and(|a| a.is_vis) }
+
+    /// Start an admission: reserve a slot, restore the longest cached prefix, plan the prefill segments.
+    /// `admit_advance` then prefills them (a slice at a time) and finishes the slot.
+    #[allow(clippy::type_complexity)]
+    pub fn admit_begin(&mut self, psc: &Scratch, ids: &[u32], max_tokens: usize, sampling: Option<(f32, f32, u32, u32)>,
+                       vis: Option<(std::rc::Rc<super::model::VisEmbed>, (Buffer, Buffer), Vec<u32>)>) -> Result<(), String> {
+        if self.admit.is_some() { return Err("an admission is already in progress".into()); }
         if ids.is_empty() { return Err("empty prompt".into()); }
         if ids.len() + max_tokens + VERIFY_ROWS + 8 > self.cap { return Err(format!("prompt of {} tokens plus max_tokens exceeds the per-slot context of {}", ids.len(), self.cap)); }
         let si = self.free.pop().ok_or("no free slot")?;
-        let (k, rope, emb, key): (&mut Kernels, Option<(Buffer, Buffer)>, _, Vec<u32>) = match vis {
-            Some((kv, emb, rope, key)) => { kv.set_rope(Some(rope.clone())); (kv, Some(rope), Some(emb), key) }
-            None => (&mut self.kb, None, None, ids.to_vec()),
+        let (rope, emb, key): (Option<(Buffer, Buffer)>, _, Vec<u32>) = match vis {
+            Some((emb, rope, key)) => (Some(rope), Some(emb), key),
+            None => (None, None, ids.to_vec()),
         };
         let is_vis = rope.is_some();
         let s = &mut self.slots[si];
         s.rope = rope;
         s.st.reset(); s.ms.reset(); s.pending = None; s.round_no = 0; s.depth = self.depth; s.acc_ema = [0.84, 0.78, 0.80, 0.80, 0.80];
         s.st.vis = emb;   // image features replace the pad embeddings of the prompt chunks
-        let mut sampler = sampling.map(|(temp, top_p, top_k, seed)| Sampler { temp, top_k: top_k as usize, top_p, rng: (seed as u64) | 1 });
+        let sampler = sampling.map(|(temp, top_p, top_k, seed)| Sampler { temp, top_k: top_k as usize, top_p, rng: (seed as u64) | 1 });
         s.pc = None;
-        let res = (|| -> Result<u32, String> {
+        let res = (|| -> Result<Admit, String> {
             let chunk = psc.max_t;
-            let dev = k.dev.clone();
+            let dev = self.kb.dev.clone();
             let next = dev.alloc(ids.len().max(1) * 4)?;
             unsafe { std::ptr::copy_nonoverlapping(ids[1..].as_ptr(), metal_rt::contents_ptr(&next) as *mut u32, ids.len() - 1) };
             // prompt-prefix cache (as the single-sequence path): restore the longest cached prefix, prefill the rest
@@ -152,44 +190,76 @@ impl Q35Batch {
             }
             // segments from `start`; image prompts: an extra boundary right after the last image pad (a cacheable prefix)
             let img_end = s.st.vis.as_ref().and_then(|v| v.abs.last()).map(|&l| l + 1).filter(|&b| use_pc && b > start && b < ids.len());
-            let mut bounds: Vec<(usize, usize)> = Vec::new();
-            { let mut pos = start; while pos < ids.len() { let mut end = (pos + chunk).min(ids.len()); if let Some(b) = img_end { if b > pos && b < end { end = b; } } bounds.push((pos, end)); pos = end; } }
-            let mut cur = 0u32;
-            for &(pos, end) in &bounds {
-                let last = end == ids.len();
-                cur = m.forward(k, &ids[pos..end], psc, &mut s.st, None, last)?;
-                prime_mtp(mtp, k, m, psc, &mut s.ms, View::new(&next), ids.len(), pos, end - pos)?;
-                if use_pc { snaps.push(std::sync::Arc::new(super::prefix::snap_state(&s.st, end))); }
+            let mut bounds: Vec<usize> = Vec::new();
+            { let mut pos = start; while pos < ids.len() { let mut end = (pos + chunk).min(ids.len()); if let Some(b) = img_end { if b > pos && b < end { end = b; } } bounds.push(end); pos = end; } }
+            Ok(Admit { si, ids: ids.to_vec(), key: key.clone(), max_tokens, sampler, is_vis, next, use_pc, snaps, bounds, bi: 0, pos: start, cur: 0, last_start: start })
+        })();
+        match res {
+            Ok(t) => { self.admit = Some(t); Ok(()) }
+            Err(e) => { self.slots[si].st.vis = None; self.free.push(si); Err(e) }
+        }
+    }
+
+    /// Prefill up to `max_rows` more prompt rows of the admission in progress (a whole segment at a time when `max_rows` is
+    /// `usize::MAX`: the original single-call behaviour). When the prompt is complete the slot is seeded and joins the batch.
+    pub fn admit_advance(&mut self, m: &Model, mtp: &Mtp, psc: &Scratch, vis_k: Option<&mut Kernels>, max_rows: usize)
+        -> Result<crate::engine::AdmitProgress, String> {
+        let mut t = self.admit.take().ok_or("no admission in progress")?;
+        let si = t.si;
+        let is_vis = t.is_vis;
+        let k: &mut Kernels = match vis_k { Some(kv) => { kv.set_rope(self.slots[si].rope.clone()); kv } None => &mut self.kb };
+        let s = &mut self.slots[si];
+        let res = (|| -> Result<bool, String> {
+            let len = t.ids.len();
+            let slice = if max_rows == usize::MAX { usize::MAX } else { (max_rows / 64 * 64).max(64) };
+            while t.pos < len {
+                let seg_end = t.bounds[t.bi];
+                let end = if slice == usize::MAX { seg_end } else { (t.pos + slice).min(seg_end) };
+                let pos = t.pos;
+                let last = end == len;
+                t.cur = m.forward(k, &t.ids[pos..end], psc, &mut s.st, None, last)?;
+                prime_mtp(mtp, k, m, psc, &mut s.ms, View::new(&t.next), len, pos, end - pos)?;
+                t.last_start = pos;
+                if end == seg_end {
+                    if t.use_pc { t.snaps.push(std::sync::Arc::new(super::prefix::snap_state(&s.st, end))); }
+                    t.bi += 1;
+                }
+                t.pos = end;
+                if slice != usize::MAX && t.pos < len { return Ok(false); }   // yield: the server decodes the other sequences now
             }
-            if let Some(smp) = sampler.as_mut() { cur = smp.sample(metal_rt::read_bytes(&psc.logits, VOCAB * 2)); }
-            if use_pc {
+            if let Some(smp) = t.sampler.as_mut() { t.cur = smp.sample(metal_rt::read_bytes(&psc.logits, VOCAB * 2)); }
+            if t.use_pc {
                 { let p = k.begin()?; p.finish()?; }   // the queue is serial: the MTP priming passes are done
-                s.pc = Some((key.clone(), cur, super::prefix::mtp_to_host(&s.ms.kv), snaps));
+                s.pc = Some((t.key.clone(), t.cur, super::prefix::mtp_to_host(&s.ms.kv), std::mem::take(&mut t.snaps)));
             }
             // MTP seed row (primed head): the last prompt position with the first generated token -> first draft in ids[1]
-            let t = ids.len();
-            let last_start = bounds.last().map(|b| b.0).unwrap_or(0);
-            let n0 = seed_rows(t, last_start, true);
-            let mut shift: Vec<u32> = ids[t - n0 + 1..].to_vec();
-            shift.push(cur);
+            let n0 = seed_rows(len, t.last_start, true);
+            let mut shift: Vec<u32> = t.ids[len - n0 + 1..].to_vec();
+            shift.push(t.cur);
             unsafe { std::ptr::copy_nonoverlapping(shift.as_ptr(), metal_rt::contents_ptr(&s.ms.sc.ids) as *mut u32, n0) };
-            s.dsamp = sampler.as_ref().filter(|_| std::env::var("BOZEN_SPEC_ONEHOT").is_err()).map(|x| (x.top_k, x.temp, x.top_p, (x.rng as u32) ^ 0x5bd1_e995));
+            s.dsamp = t.sampler.as_ref().filter(|_| std::env::var("BOZEN_SPEC_ONEHOT").is_err()).map(|x| (x.top_k, x.temp, x.top_p, (x.rng as u32) ^ 0x5bd1_e995));
             let p = k.begin()?;
-            mtp.forward(k, &p, n0, &m.embed, v(&s.ms.sc.ids), at(&psc.normed, (t - n0 - last_start) * H * 2), t - n0, &mut s.ms.kv, &s.ms.sc)?;
+            mtp.forward(k, &p, n0, &m.embed, v(&s.ms.sc.ids), at(&psc.normed, (len - n0 - t.last_start) * H * 2), len - n0, &mut s.ms.kv, &s.ms.sc)?;
             head(m, mtp, k, &p, s, 0, 1)?;
             p.finish()?;
-            Ok(cur)
+            Ok(true)
         })();
         if is_vis { k.set_rope(None); }
+        let finished = match res {
+            Ok(f) => f,
+            Err(e) => { self.slots[si].st.vis = None; self.free.push(si); return Err(e); }
+        };
+        if !finished { self.admit = Some(t); return Ok(crate::engine::AdmitProgress { outs: vec![], done: None }); }
         self.slots[si].st.vis = None;
-        let cur = match res { Ok(c) => c, Err(e) => { self.free.push(si); return Err(e); } };
+        let (cur, max_tokens, sampler) = (t.cur, t.max_tokens, t.sampler);
         let s = &mut self.slots[si];
         s.sampler = sampler; s.cur = cur; s.n_gen = 0; s.max_tokens = max_tokens;
-        if EOS.contains(&cur) || max_tokens == 0 { self.free.push(si); return Ok((si, None, vec![])); }
+        let done = |d: Option<(usize, Option<u32>)>, outs: Vec<SlotOut>| Ok(crate::engine::AdmitProgress { outs, done: d });
+        if EOS.contains(&cur) || max_tokens == 0 { self.free.push(si); return done(Some((si, None)), vec![]); }
         s.n_gen = 1;
-        if max_tokens <= 1 { self.free.push(si); return Ok((si, Some(cur), vec![SlotOut { slot: si, toks: vec![], done: true }])); }
+        if max_tokens <= 1 { self.free.push(si); return done(Some((si, Some(cur))), vec![SlotOut { slot: si, toks: vec![], done: true }]); }
         self.active.push(si);
-        Ok((si, Some(cur), vec![]))
+        done(Some((si, Some(cur))), vec![])
     }
 
     /// One synchronous batched round for every active sequence; returns the tokens each produced.

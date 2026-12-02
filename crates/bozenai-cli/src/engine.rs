@@ -36,6 +36,10 @@ impl GenStats {
 /// Tokens one concurrency slot produced in a batched step; `done` = the sequence finished (EOS or max_tokens) and its slot is free.
 pub struct SlotOut { pub slot: usize, pub toks: Vec<u32>, pub done: bool }
 
+/// Progress of a chunked admission (`Engine::batch_admit_advance`): tokens other slots produced meanwhile, and the finished
+/// admission once the whole prompt is prefilled: (slot, first token or None when the sequence ended at once).
+pub struct AdmitProgress { pub outs: Vec<SlotOut>, pub done: Option<(usize, Option<u32>)> }
+
 pub trait Engine {
     fn render(&self, msgs: &[(&str, &str)], thinking: bool, effort: tokenizer::Effort) -> String;
     fn generate(&mut self, req: GenReq<'_>, emit: &mut dyn FnMut(u32)) -> Result<GenStats, String>;
@@ -50,6 +54,16 @@ pub trait Engine {
     /// Prefill a new sequence into a free slot; returns (slot, first token or None if it ended immediately, tokens other slots
     /// produced while the pipeline was drained).
     fn batch_admit(&mut self, _ids: &[u32], _max_tokens: usize, _sampling: Option<Sampling>) -> Result<(usize, Option<u32>, Vec<SlotOut>), String> { Err("no batching".into()) }
+    /// True when `batch_admit_begin` / `batch_admit_advance` prefill a prompt in slices, so the server can decode the other
+    /// sequences between slices instead of stalling them for the whole prefill.
+    fn batch_chunked_admit(&self) -> bool { false }
+    /// Start admitting a prompt (text, or with `images`: `ids` already holds each image's pad tokens): reserve a slot, restore
+    /// the cached prefix, plan the prefill. Returns the tokens other slots produced while the pipeline drained. Only one
+    /// admission at a time; `batch_has_free` is false while it runs.
+    fn batch_admit_begin(&mut self, _ids: &[u32], _images: &[crate::vision::VImage], _max_tokens: usize, _sampling: Option<Sampling>)
+        -> Result<Vec<SlotOut>, String> { Err("no chunked admission".into()) }
+    /// Prefill up to `max_rows` more prompt rows (`usize::MAX`: everything left, one segment at a time as `batch_admit` does).
+    fn batch_admit_advance(&mut self, _max_rows: usize) -> Result<AdmitProgress, String> { Err("no chunked admission".into()) }
     /// Advance all active sequences by one completed command buffer.
     fn batch_step(&mut self) -> Result<Vec<SlotOut>, String> { Err("no batching".into()) }
     /// `batch_admit` for a prompt with images (`ids` already holds each image's pad tokens, vision::expand_pads).
@@ -207,6 +221,22 @@ impl Engine for Qwen35 {
         let mtp = self.mtp.as_ref().ok_or("no MTP head")?;
         self.batch.as_mut().ok_or("concurrency not enabled")?.admit(&self.model, mtp, &self.scratch, ids, max_tokens, sampling)
     }
+    fn batch_chunked_admit(&self) -> bool { true }
+    fn batch_admit_begin(&mut self, ids: &[u32], images: &[crate::vision::VImage], max_tokens: usize, sampling: Option<Sampling>) -> Result<Vec<SlotOut>, String> {
+        let vis = if images.is_empty() { None } else {
+            let pad = self.image_token.ok_or("this model does not accept images")?;
+            let (emb, rope, key, _) = self.vision_inputs(ids, images, pad)?;
+            Some((emb, rope, key))
+        };
+        self.batch.as_mut().ok_or("concurrency not enabled")?.admit_begin(&self.scratch, ids, max_tokens, sampling, vis)?;
+        Ok(vec![])
+    }
+    fn batch_admit_advance(&mut self, max_rows: usize) -> Result<AdmitProgress, String> {
+        let mtp = self.mtp.as_ref().ok_or("no MTP head")?;
+        let b = self.batch.as_mut().ok_or("concurrency not enabled")?;
+        let vk = if b.admit_is_vis() { self.vit.as_mut().map(|(_, kv)| kv) } else { None };
+        b.admit_advance(&self.model, mtp, &self.scratch, vk, max_rows)
+    }
     fn batch_step(&mut self) -> Result<Vec<SlotOut>, String> {
         let mtp = self.mtp.as_ref().ok_or("no MTP head")?;
         self.batch.as_mut().ok_or("concurrency not enabled")?.step(&self.model, mtp)
@@ -347,6 +377,22 @@ impl Engine for Flash {
         let (bs, ms) = self.batch.as_mut().unwrap();
         bs.admit_vis(&self.model, mtp, &self.scratch, ms, ids, max_tokens, sampling, Some((kv, emb, rope, key)))
     }
+    fn batch_chunked_admit(&self) -> bool { true }
+    fn batch_admit_begin(&mut self, ids: &[u32], images: &[crate::vision::VImage], max_tokens: usize, sampling: Option<Sampling>) -> Result<Vec<SlotOut>, String> {
+        let vis = if images.is_empty() { None } else {
+            let pad = self.image_token.ok_or("this model does not accept images")?;
+            let (emb, rope, key, _) = self.vision_inputs(ids, images, pad)?;
+            Some((emb, rope, key))
+        };
+        let (bs, ms) = self.batch.as_mut().ok_or("concurrency not enabled")?;
+        bs.admit_begin(&self.model, &self.scratch, ms, ids, max_tokens, sampling, vis)
+    }
+    fn batch_admit_advance(&mut self, max_rows: usize) -> Result<AdmitProgress, String> {
+        let FlashMode::Spec(mtp) = &self.mode else { return Err("no MTP head".into()) };
+        let (bs, ms) = self.batch.as_mut().ok_or("concurrency not enabled")?;
+        let vk = if bs.admit_is_vis() { self.vit.as_mut().map(|(_, kv)| kv) } else { None };
+        bs.admit_advance(&self.model, mtp, &self.scratch, ms, vk, max_rows)
+    }
     fn batch_step(&mut self) -> Result<Vec<SlotOut>, String> {
         let FlashMode::Spec(mtp) = &self.mode else { return Err("no MTP head".into()) };
         let (bs, _) = self.batch.as_mut().ok_or("concurrency not enabled")?;
@@ -478,6 +524,20 @@ impl Engine for Inkling {
     fn batch_active(&self) -> usize { self.batch.as_ref().map_or(0, |b| b.active()) }
     fn batch_admit(&mut self, ids: &[u32], max_tokens: usize, sampling: Option<Sampling>) -> Result<(usize, Option<u32>, Vec<SlotOut>), String> {
         self.batch.as_mut().ok_or("concurrency not enabled")?.admit(&self.model, &self.scratch, ids, max_tokens, sampling)
+    }
+    fn batch_chunked_admit(&self) -> bool { true }
+    fn batch_admit_begin(&mut self, ids: &[u32], images: &[crate::vision::VImage], max_tokens: usize, sampling: Option<Sampling>) -> Result<Vec<SlotOut>, String> {
+        let vis = if images.is_empty() { None } else {
+            let pad = self.image_token.ok_or("this model does not accept images")?;
+            if self.batch.is_none() { return Err("concurrency not enabled".into()); }
+            let (feat, positions, key, boundary, _) = self.vision_inputs(ids, images, pad)?;
+            Some((feat, positions, key, boundary))
+        };
+        self.batch.as_mut().ok_or("concurrency not enabled")?.admit_begin(ids, max_tokens, sampling, vis)?;
+        Ok(vec![])
+    }
+    fn batch_admit_advance(&mut self, max_rows: usize) -> Result<AdmitProgress, String> {
+        self.batch.as_mut().ok_or("concurrency not enabled")?.admit_advance(&self.model, &self.scratch, max_rows)
     }
     fn batch_step(&mut self) -> Result<Vec<SlotOut>, String> {
         self.batch.as_mut().ok_or("concurrency not enabled")?.step(&self.model)
