@@ -96,6 +96,7 @@ pub fn serve(a: &[String]) -> Result<(), String> {
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let Ok(s) = conn else { continue };
+            let _ = s.set_nodelay(true);
             let sh = shared.clone();
             std::thread::spawn(move || handle(s, &sh));
         }
@@ -244,8 +245,11 @@ fn run_job(engine: &mut dyn engine::Engine, tk: &tokenizer::Tokenizer, ctx: usiz
 }
 
 fn reply(s: &mut TcpStream, code: &str, ctype: &str, body: &str) {
-    let _ = write!(s, "HTTP/1.1 {code}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{body}", body.len());
+    let _ = send(s, &format!("HTTP/1.1 {code}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{body}", body.len()));
 }
+
+/// One write + flush per message, so each SSE event goes out as a single TCP segment.
+fn send(s: &mut TcpStream, text: &str) -> bool { s.write_all(text.as_bytes()).is_ok() && s.flush().is_ok() }
 
 fn err_json(msg: &str) -> String { serde_json::json!({"error": {"message": msg}}).to_string() }
 
@@ -273,9 +277,9 @@ fn handle(mut s: TcpStream, sh: &Shared) {
         ("GET", "/") | ("GET", "/dashboard") | ("GET", "/dashboard/") => reply(&mut s, "200 OK", "text/html; charset=utf-8", DASHBOARD),
         ("GET", "/metrics") => reply(&mut s, "200 OK", "application/json", &metrics::snapshot().to_string()),
         ("GET", "/metrics/stream") => {
-            if write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").is_err() { return; }
+            if !send(&mut s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n") { return; }
             loop {
-                if write!(s, "data: {}\n\n", metrics::snapshot()).is_err() || s.flush().is_err() { return; }
+                if !send(&mut s, &format!("data: {}\n\n", metrics::snapshot())) { return; }
                 std::thread::sleep(std::time::Duration::from_millis(1000));
             }
         }
@@ -398,8 +402,7 @@ fn chat(mut s: TcpStream, sh: &Shared, body: &str) {
     let chunk = |delta: serde_json::Value, fin: serde_json::Value| serde_json::json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": mname, "choices": [{"index": 0, "delta": delta, "finish_reason": fin}]});
     let mut alive = true;
     if stream {
-        alive = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").is_ok()
-            && write!(s, "data: {}\n\n", chunk(serde_json::json!({"role": "assistant", "content": ""}), serde_json::Value::Null)).is_ok();
+        alive = send(&mut s, &format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\ndata: {}\n\n", chunk(serde_json::json!({"role": "assistant", "content": ""}), serde_json::Value::Null)));
     }
     let mut utf8 = tokenizer::Utf8Stream::default();
     let inline = sh.format == reasoning::Format::Inline;
@@ -413,13 +416,23 @@ fn chat(mut s: TcpStream, sh: &Shared, body: &str) {
         if stream {
             if !alive { return; }
             let delta = if reason { serde_json::json!({"reasoning_content": piece}) } else { serde_json::json!({"content": piece}) };
-            alive = write!(s, "data: {}\n\n", chunk(delta, serde_json::Value::Null)).is_ok() && s.flush().is_ok();
+            alive = send(&mut s, &format!("data: {}\n\n", chunk(delta, serde_json::Value::Null)));
         } else if reason { thought.push_str(piece); } else { text.push_str(piece); }
     };
     if inline && open && !chan { emit(false, "<think>\n"); }
     let stats = loop {
-        match rrx.recv() {
-            Ok(Event::Token(tid)) => {
+        // while the engine prefills a long prompt no token arrives for seconds: send an empty-content chunk once a second so the
+        // client (and any proxy) sees a live stream instead of silence
+        let ev = match rrx.recv_timeout(std::time::Duration::from_millis(1000)) {
+            Ok(ev) => ev,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if stream { emit(false, ""); }   // an empty content delta
+                continue;
+            }
+            Err(_) => return,
+        };
+        match ev {
+            Event::Token(tid) => {
                 let bytes = sh.tk.token_bytes(tid);
                 splitter.token(bytes.len());
                 utf8.push(&bytes, |piece| {
@@ -428,8 +441,8 @@ fn chat(mut s: TcpStream, sh: &Shared, body: &str) {
                     splitter.push(piece, |r, t| { if !inline || chan { emit(r, t); } });
                 });
             }
-            Ok(Event::Done(st)) => break st,
-            Ok(Event::Error(code, m)) => { if !stream { reply(&mut s, code, "application/json", &err_json(&m)); } return; }
+            Event::Done(st) => break st,
+            Event::Error(code, m) => { if !stream { reply(&mut s, code, "application/json", &err_json(&m)); } return; }
             _ => return,
         }
     };
@@ -454,7 +467,7 @@ fn chat(mut s: TcpStream, sh: &Shared, body: &str) {
     if !calls.is_empty() {
         fin = "tool_calls";
         if stream && alive {
-            alive = write!(s, "data: {}\n\n", chunk(serde_json::json!({"tool_calls": calls}), serde_json::Value::Null)).is_ok() && s.flush().is_ok();
+            alive = send(&mut s, &format!("data: {}\n\n", chunk(serde_json::json!({"tool_calls": calls}), serde_json::Value::Null)));
         }
     }
     let usage = serde_json::json!({"prompt_tokens": prompt_tokens, "completion_tokens": n, "total_tokens": prompt_tokens + n,
@@ -462,7 +475,7 @@ fn chat(mut s: TcpStream, sh: &Shared, body: &str) {
     if stream {
         let mut last = chunk(serde_json::json!({}), serde_json::json!(fin));
         last["usage"] = usage;
-        let _ = write!(s, "data: {}\n\ndata: [DONE]\n\n", last);
+        let _ = send(&mut s, &format!("data: {}\n\ndata: [DONE]\n\n", last));
     } else {
         let mut message = serde_json::json!({"role": "assistant", "content": text});
         if !calls.is_empty() {
