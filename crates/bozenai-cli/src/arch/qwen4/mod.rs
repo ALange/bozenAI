@@ -6,3 +6,4 @@ pub mod hc;
 pub mod mlp;
 pub mod model;
 pub mod plain;
+pub mod prompt;

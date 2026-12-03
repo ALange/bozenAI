@@ -179,7 +179,11 @@ pub fn pretokenize_o200k(s: &str) -> Vec<&str> {
 
 impl Tokenizer {
     pub fn load(dir: &Path) -> Result<Self, String> {
-        let j: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("tokenizer.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        // Qwen4 checkpoints may ship no top-level tokenizer.json, only `tokenizer-compat/tokenizer.json`
+        let path = if dir.join("tokenizer.json").is_file() { dir.join("tokenizer.json") }
+                   else if dir.join("tokenizer-compat/tokenizer.json").is_file() { dir.join("tokenizer-compat/tokenizer.json") }
+                   else { dir.join("tokenizer.json") };
+        let j: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?).map_err(|e| e.to_string())?;
         let m = &j["model"];
         let mut vocab = HashMap::new();
         let mut max_id = 0;
@@ -249,7 +253,7 @@ impl Effort {
     /// A request's `reasoning_effort`: (thinking, effort). `none` turns thinking off.
     pub fn parse(v: &str) -> Option<(bool, Effort)> {
         Some(match v.trim() {
-            "none" => (false, Effort::Low),
+            "none" | "off" => (false, Effort::Low),
             "minimal" | "low" => (true, Effort::Low),
             "medium" => (true, Effort::Medium),
             "high" => (true, Effort::High),
@@ -354,6 +358,22 @@ impl Utf8Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loads_tokenizer_compat_when_there_is_no_top_level_file() {
+        let dir = std::env::temp_dir().join(format!("bozen-tk-compat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tokenizer-compat")).unwrap();
+        let tj = r#"{"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[],"ignore_merges":true},"added_tokens":[{"id":2,"content":"<|im_start|>"}]}"#;
+        assert!(Tokenizer::load(&dir).is_err(), "no tokenizer anywhere");
+        std::fs::write(dir.join("tokenizer-compat/tokenizer.json"), tj).unwrap();
+        let t = Tokenizer::load(&dir).expect("falls back to tokenizer-compat/tokenizer.json");
+        assert!(t.ignore_merges);
+        // a top-level file wins over the compat copy
+        std::fs::write(dir.join("tokenizer.json"), tj.replace("\"ignore_merges\":true", "\"ignore_merges\":false")).unwrap();
+        assert!(!Tokenizer::load(&dir).unwrap().ignore_merges);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn letter_class_differs_by_architecture() {

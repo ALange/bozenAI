@@ -448,7 +448,7 @@ struct Qwen4 {
     dev: Device,
 }
 impl Engine for Qwen4 {
-    fn render(&self, msgs: &[(&str, &str)], thinking: bool, effort: tokenizer::Effort) -> String { tokenizer::chat_prompt(msgs, thinking, effort) }
+    fn render(&self, msgs: &[(&str, &str)], thinking: bool, effort: tokenizer::Effort) -> String { arch::qwen4::prompt::chat_prompt(msgs, thinking, effort) }
     fn generate(&mut self, req: GenReq<'_>, emit: &mut dyn FnMut(u32)) -> Result<GenStats, String> {
         // greedy when the request has no sampling settings (spec_sampling's convention)
         let mut sampler = match req.sampling {

@@ -1,0 +1,394 @@
+[
+ {
+  "name": "user only, thinking high",
+  "thinking": true,
+  "effort": "high",
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is 2+2?"
+   }
+  ],
+  "tools": [],
+  "bozen": [
+   [
+    "user",
+    "What is 2+2?"
+   ]
+  ],
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "system + user, thinking off",
+  "thinking": false,
+  "effort": "off",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are terse."
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "tools": [],
+  "bozen": [
+   [
+    "system",
+    "You are terse."
+   ],
+   [
+    "user",
+    "Hi"
+   ]
+  ],
+  "expected": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nYou are terse.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "user content keeps its whitespace",
+  "thinking": true,
+  "effort": "xhigh",
+  "messages": [
+   {
+    "role": "user",
+    "content": "  padded \n"
+   }
+  ],
+  "tools": [],
+  "bozen": [
+   [
+    "user",
+    "  padded \n"
+   ]
+  ],
+  "expected": "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\n  padded \n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "multi-turn with reasoning, low",
+  "thinking": true,
+  "effort": "low",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Capital of Poland?"
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": "  The capital is Warsaw.  ",
+    "content": "  Warsaw.  "
+   },
+   {
+    "role": "user",
+    "content": "And of Czechia?"
+   }
+  ],
+  "tools": [],
+  "bozen": [
+   [
+    "user",
+    "Capital of Poland?"
+   ],
+   [
+    "assistant",
+    "  The capital is Warsaw.    Warsaw.  "
+   ],
+   [
+    "user",
+    "And of Czechia?"
+   ]
+  ],
+  "expected": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nCapital of Poland?<|im_end|>\n<|im_start|>assistant\n<think>The capital is Warsaw.</think>Warsaw.<|im_end|>\n<|im_start|>user\nAnd of Czechia?<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "assistant without reasoning",
+  "thinking": true,
+  "effort": "high",
+  "messages": [
+   {
+    "role": "user",
+    "content": "a"
+   },
+   {
+    "role": "assistant",
+    "content": "b"
+   },
+   {
+    "role": "user",
+    "content": "c"
+   }
+  ],
+  "tools": [],
+  "bozen": [
+   [
+    "user",
+    "a"
+   ],
+   [
+    "assistant",
+    "b"
+   ],
+   [
+    "user",
+    "c"
+   ]
+  ],
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n<think></think>b<|im_end|>\n<|im_start|>user\nc<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tools declared",
+  "thinking": true,
+  "effort": "xhigh",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be helpful."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Kraków?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Current weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "units": {
+        "type": "string",
+        "enum": [
+         "c",
+         "f"
+        ]
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "add",
+     "description": "Add numbers: zażółć",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "number"
+       },
+       "b": {
+        "type": "number"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "bozen": [
+   [
+    "tools",
+    "[{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"units\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}}, \"required\": [\"city\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"add\", \"description\": \"Add numbers: zażółć\", \"parameters\": {\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"number\"}, \"b\": {\"type\": \"number\"}}}}}]"
+   ],
+   [
+    "system",
+    "Be helpful."
+   ],
+   [
+    "user",
+    "Weather in Kraków?"
+   ]
+  ],
+  "expected": "<|im_start|>system\nReasoning effort is set to xhigh.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"units\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"add\", \"description\": \"Add numbers: zażółć\", \"parameters\": {\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"number\"}, \"b\": {\"type\": \"number\"}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nBe helpful.<|im_end|>\n<|im_start|>user\nWeather in Kraków?<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tool calls and results",
+  "thinking": true,
+  "effort": "high",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Kraków and 2+3?"
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": "Need two tools.",
+    "content": "Checking.",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Kraków",
+        "units": "c"
+       }
+      }
+     },
+     {
+      "id": "c2",
+      "type": "function",
+      "function": {
+       "name": "add",
+       "arguments": {
+        "a": 2,
+        "b": 3.5
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "c1",
+    "content": "12 degrees, cloudy"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "c2",
+    "content": "5.5"
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": "",
+    "content": "It is 12 °C and the sum is 5.5."
+   },
+   {
+    "role": "user",
+    "content": "Thanks"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Current weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "units": {
+        "type": "string",
+        "enum": [
+         "c",
+         "f"
+        ]
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "add",
+     "description": "Add numbers: zażółć",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "number"
+       },
+       "b": {
+        "type": "number"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "bozen": [
+   [
+    "tools",
+    "[{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"units\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}}, \"required\": [\"city\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"add\", \"description\": \"Add numbers: zażółć\", \"parameters\": {\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"number\"}, \"b\": {\"type\": \"number\"}}}}}]"
+   ],
+   [
+    "user",
+    "Weather in Kraków and 2+3?"
+   ],
+   [
+    "assistant",
+    "Need two tools.Checking.get_weather{\"city\": \"Kraków\", \"units\": \"c\"}add{\"a\": 2, \"b\": 3.5}"
+   ],
+   [
+    "tool:c1",
+    "12 degrees, cloudy"
+   ],
+   [
+    "tool:c2",
+    "5.5"
+   ],
+   [
+    "assistant",
+    "It is 12 °C and the sum is 5.5."
+   ],
+   [
+    "user",
+    "Thanks"
+   ]
+  ],
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"units\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"add\", \"description\": \"Add numbers: zażółć\", \"parameters\": {\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"number\"}, \"b\": {\"type\": \"number\"}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Kraków and 2+3?<|im_end|>\n<|im_start|>assistant\n<think>Need two tools.</think>Checking.<tool_call>\n<function=get_weather>\n<parameter=city>\nKraków\n</parameter>\n<parameter=units>\nc\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n3.5\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n12 degrees, cloudy\n<|im_end|>\n<|im_start|>tool\n5.5\n<|im_end|>\n<|im_start|>assistant\n<think></think>It is 12 °C and the sum is 5.5.<|im_end|>\n<|im_start|>user\nThanks<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tool call with no content or arguments",
+  "thinking": false,
+  "effort": "off",
+  "messages": [
+   {
+    "role": "user",
+    "content": "go"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "x",
+      "type": "function",
+      "function": {
+       "name": "ping",
+       "arguments": {}
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "x",
+    "content": "pong"
+   }
+  ],
+  "tools": [],
+  "bozen": [
+   [
+    "user",
+    "go"
+   ],
+   [
+    "assistant",
+    "ping{}"
+   ],
+   [
+    "tool:x",
+    "pong"
+   ]
+  ],
+  "expected": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=ping>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\npong\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ }
+]

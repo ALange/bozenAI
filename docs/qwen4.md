@@ -41,3 +41,13 @@ Measured on this machine (4 layers: 3 GDN + 1 attention): logits rel. RMS 1.7e-2
 identical), 2.0e-2 (sigmoid gate), 1.9e-2 at 2600 tokens (past the sparse-indexer threshold), 2.5e-2 at the real
 248320-token vocabulary; per-layer hidden states within 2e-2. Greedy continuations of random models diverge once two logits
 are within bf16 noise (11/24 and 8/24 on the sigmoid-gate runs).
+
+## Chat template and tokenizer
+
+Qwen4 has its own chat template (`arch/qwen4/prompt.rs`, checked against `oracle/qwen4_chat_template.jinja` = the template of llama.cpp
+PR #33626 via `oracle/dump_qwen4_chat.py` -> `oracle/qwen4_chat_golden.json`): a system block `Reasoning effort is set to <xhigh|high|low|off>.`
+(tools are declared inside it), compact thinking `<think>…</think>answer`, generation prompt `…<think>` (`<think></think>` when off), tool
+results as their own `tool` turn, tool calls concatenated without separators. Not reproduced: reordering of tool results by `tool_call_id`
+and media placeholders. A request without `reasoning_effort` renders `xhigh` (the server default), not the template's `high`.
+`reasoning_effort: "off"` is accepted. The tokenizer falls back to `tokenizer-compat/tokenizer.json` when a checkpoint has no top-level
+one, and honours `ignore_merges` (Qwen4's tiktoken-style encoding). The pre-tokenizer letter class (`marks`) for Qwen4 follows qwen4_exp; it is unverified until a real tokenizer is available.
