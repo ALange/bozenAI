@@ -1420,6 +1420,84 @@ fn open_model(model: &Path, dev: &metal_rt::Device) -> Result<Store, String> {
     Ok(st)
 }
 
+
+/// Qwen4 (dense) against the HF reference: per-layer hidden states, last-token logits and a greedy continuation of the tiny
+/// random-weight model written by `oracle/dump_qwen4_reference.py`.
+fn q4_test(model: PathBuf, golden: PathBuf) -> Result<(), String> {
+    use arch::qwen4 as q4;
+    let dev = metal_rt::Device::new()?;
+    let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(model.join("config.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let st = open_model(&model, &dev)?;
+    let m = q4::model::Model::load(&st, q4::dims::Dims::from_config(&cfg)?)?;
+    let d = q4::dims::dims();
+    let mut k = q4::dims::new_kernels(dev.clone());
+    let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(golden.join("prompt.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let ids: Vec<u32> = meta["ids"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect();
+    let want: Vec<u32> = meta["greedy"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect();
+    let t = ids.len();
+    println!("qwen4: {} layers ({} GDN, {} attention), vocab {}, MLP {}; prompt {t} tokens", d.layers, d.n_gdn, d.n_attn, d.vocab, d.inter);
+    let mut sc = q4::model::Scratch::new(&dev, t.max(64))?;
+    sc.ensure_prefill(&dev, 4096)?;
+    let mut seq = q4::model::SeqState::new(&dev, 4096)?;
+    let rd = |p: PathBuf| -> Result<Vec<f32>, String> { Ok(std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()) };
+    let mut worst = 0f64;
+    {   // embeddings: hidden_states[0] of the reference (the token embedding repeated over the 4 residual streams)
+        unsafe { std::ptr::copy_nonoverlapping(ids.as_ptr(), metal_rt::contents_ptr(&sc.ids) as *mut u32, t) };
+        let p = k.begin()?;
+        k.embed_tile(&p, t, 2560, 4, &m.embed, kernels::View::new(&sc.ids), kernels::View::new(&sc.hidden))?;
+        p.finish()?;
+        let want = rd(golden.join("hidden_L0.bin"))?;
+        compare("embed", &bf16_bytes(metal_rt::read_bytes(&sc.hidden, t * 4 * 2560 * 2)), &want, 2e-2);
+    }
+    if std::env::var("Q4_STAGES").is_ok() {   // layer 0 stage by stage (each stage in its own command buffer)
+        use kernels::View as V;
+        let (hid, mixed, injw, branch) = (V::new(&sc.hidden), V::new(&sc.mixed), V::new(&sc.injw), V::new(&sc.branch));
+        let l = &m.layers[0];
+        let gd = |n: &str, got: Vec<f32>, tol: f64| { let w = rd(golden.join(format!("stage_{n}.bin"))).unwrap(); compare(n, &got, &w, tol); };
+        { let p = k.begin()?; l.attn_hc.mix(&mut k, &p, t, hid, &sc.hc, mixed, Some(injw))?; p.finish()?; }
+        gd("l0.attn_hyper_connection.0", bf16_bytes(metal_rt::read_bytes(&sc.mixed, t * 2560 * 2)), 3e-2);
+        let inj: Vec<f32> = bf16_bytes(metal_rt::read_bytes(&sc.injw, t * 4 * 2));
+        gd("l0.attn_hyper_connection.2", inj, 3e-2);
+        if let q4::model::Mixer::Gdn(w) = &l.mixer {
+            let p = k.begin()?; w.forward(&mut k, &p, t, mixed, &sc.gdn, &mut seq.gdn[0], branch)?; p.finish()?;
+            gd("l0.gdn.in_proj_qkv.0", bf16_bytes(metal_rt::read_bytes(&sc.gdn.mixed, t * 10240 * 2)), 3e-2);
+            gd("l0.gdn.in_proj_z.0", bf16_bytes(metal_rt::read_bytes(&sc.gdn.z, t * 6144 * 2)), 3e-2);
+            gd("l0.gdn.in_proj_a.0", bf16_bytes(metal_rt::read_bytes(&sc.gdn.a, t * 48 * 2)), 3e-2);
+            gd("l0.gdn.in_proj_b.0", bf16_bytes(metal_rt::read_bytes(&sc.gdn.b, t * 48 * 2)), 3e-2);
+            gd("l0.gdn.norm_in", bf16_bytes(metal_rt::read_bytes(&sc.gdn.y, t * 6144 * 2)), 5e-2);
+            gd("l0.gdn.norm_out", bf16_bytes(metal_rt::read_bytes(&sc.gdn.normed, t * 6144 * 2)), 5e-2);
+            gd("l0.linear_attn.0", bf16_bytes(metal_rt::read_bytes(&sc.branch, t * 2560 * 2)), 5e-2);
+        }
+        { let p = k.begin()?; l.mlp_hc.mix_pending(&mut k, &p, t, hid, branch, injw, &sc.hc, mixed, Some(injw))?; p.finish()?; }
+        gd("l0.mlp_hyper_connection.0", bf16_bytes(metal_rt::read_bytes(&sc.mixed, t * 2560 * 2)), 5e-2);
+        { let p = k.begin()?; l.mlp.forward(&mut k, &p, t, mixed, &sc.mlp, branch)?; p.finish()?; }
+        gd("l0.mlp.0", bf16_bytes(metal_rt::read_bytes(&sc.branch, t * 2560 * 2)), 5e-2);
+        seq.reset();
+        let p = k.begin()?; k.embed_tile(&p, t, 2560, 4, &m.embed, kernels::View::new(&sc.ids), kernels::View::new(&sc.hidden))?; p.finish()?;
+    }
+    let first = {
+        let mut cb = |li: usize, sc: &q4::model::Scratch| {
+            if li + 1 == d.layers { return; }   // the reference's last hidden state is the post-mixer (H-wide) one: covered by the logits
+            let want = match rd(golden.join(format!("hidden_L{}.bin", li + 1))) { Ok(x) => x, Err(e) => { println!("layer {li}: {e}"); return; } };
+            let got = bf16_bytes(metal_rt::read_bytes(&sc.hidden, t * 4 * 2560 * 2));
+            let (mut se, mut sr) = (0f64, 0f64);
+            for (g, w) in got.iter().zip(&want) { se += ((g - w) as f64).powi(2); sr += (*w as f64).powi(2); }
+            let rel = (se / sr.max(1e-30)).sqrt(); worst = worst.max(rel);
+            println!("  layer {li:2} ({}) rel_rms={rel:.3e}", if d.is_attn[li] { "attn" } else { "gdn " });
+        };
+        m.forward(&mut k, &ids, &sc, &mut seq, Some(&mut cb))?
+    };
+    println!("worst layer rel_rms = {worst:.3e}{}", if worst > 5e-2 { "  <-- BAD" } else { "" });
+    let logits = bf16_bytes(metal_rt::read_bytes(&sc.logits, d.vocab * 2));
+    let ref_logits = rd(golden.join("logits_last.bin"))?;
+    let ok = compare("logits", &logits, &ref_logits, 5e-2);
+    let mut got = vec![first];
+    for _ in 1..want.len() { let nx = m.forward(&mut k, &[*got.last().unwrap()], &sc, &mut seq, None)?; got.push(nx); }
+    let n_ok = got.iter().zip(&want).take_while(|(a, b)| a == b).count();
+    println!("greedy continuation: {n_ok}/{} tokens identical to the HF reference\nours: {:?}\nref : {:?}", want.len(), got, want);
+    if ok && n_ok >= want.len().min(8) { println!("PASS"); Ok(()) } else { Err("qwen4 does not match the reference".into()) }
+}
+
 fn model_test(model: PathBuf, oracle: PathBuf, name: String) -> Result<(), String> {
     let dev = metal_rt::Device::new()?;
     let st = open_model(&model, &dev)?;
@@ -4382,7 +4460,7 @@ fn bench_remote(a: &[String], url: &str, so: (f32, f32, usize, u64), reps: usize
     Ok(())
 }
 
-const DEV_COMMANDS: &[&str] = &["dev", "batch-bench", "batch-test", "vision-pre-test", "vit-test", "bench-qmv-wide", "inspect", "qmv-test", "hc-test", "moe-test", "bench-gemm", "bench-qgemm", "bench-moe", "gdn-test", "bench-gdn", "profile-gdn", "attn-test", "bench-attn", "bench-dispatch", "inkling-test", "inkling-load", "ink-vit-test", "model-test", "layer-test", "tok-test", "tok-dump", "generate-dev", "profile-model", "moe-prefill-test", "hc-fused-test", "bench-moe-t", "bench-moe-prefill", "bench-moe-stages", "bench-hc-stages", "idx-test", "decode-bench", "mtp-accept", "spec-test", "verify-test", "row-diag", "prefill-test", "det-test", "pf-det", "chat-test", "bench-overlap", "bench-i8", "bench-dense-a8", "chunk-test", "bench-layout-i8", "bench-layout-in", "bench-qmv-mt", "bench-hc-prefill", "ppl", "bench-layout", "bench-moe-a8", "bench-bw", "bench-qmv", "q35-test", "q35-probe", "q35-recur", "q35-bench-qmv", "q35-bench-qverify", "qverify-unit", "qverify-probe", "attn-row-test", "verify-diff", "q35-profile", "q35-bench-attn", "q35-gqa-test", "q35-bench-a8", "q35-mtp-tf", "gguf-diff"];
+const DEV_COMMANDS: &[&str] = &["dev", "batch-bench", "batch-test", "vision-pre-test", "vit-test", "bench-qmv-wide", "inspect", "qmv-test", "hc-test", "moe-test", "bench-gemm", "bench-qgemm", "bench-moe", "gdn-test", "bench-gdn", "profile-gdn", "attn-test", "bench-attn", "bench-dispatch", "inkling-test", "inkling-load", "ink-vit-test", "model-test", "layer-test", "tok-test", "tok-dump", "generate-dev", "profile-model", "moe-prefill-test", "hc-fused-test", "bench-moe-t", "bench-moe-prefill", "bench-moe-stages", "bench-hc-stages", "idx-test", "decode-bench", "mtp-accept", "spec-test", "verify-test", "row-diag", "prefill-test", "det-test", "pf-det", "chat-test", "bench-overlap", "bench-i8", "bench-dense-a8", "chunk-test", "bench-layout-i8", "bench-layout-in", "bench-qmv-mt", "bench-hc-prefill", "ppl", "bench-layout", "bench-moe-a8", "bench-bw", "bench-qmv", "q35-test", "q35-probe", "q35-recur", "q35-bench-qmv", "q35-bench-qverify", "qverify-unit", "qverify-probe", "attn-row-test", "verify-diff", "q35-profile", "q35-bench-attn", "q35-gqa-test", "q35-bench-a8", "q35-mtp-tf", "gguf-diff", "q4-test"];
 
 const HELP: &str = "bozenai - fast local LLM inference on Apple Silicon (Metal)
 
@@ -5113,6 +5191,7 @@ fn run() -> Result<(), String> {
         Some("inkling-test") => inkling_test(),
         Some("ink-vit-test") => ink_vit_test(arg(2, "bozenai ink-vit-test <model_dir> <oracle_dir> <image>")?.into(), arg(3, "oracle_dir")?.into(), arg(4, "image")?.into()),
         Some("inkling-load") => inkling_load(config::resolve_model(&a)?),
+        Some("q4-test") => q4_test(arg(2, "bozenai q4-test <model_dir> <golden_dir>")?.into(), arg(3, "bozenai q4-test <model_dir> <golden_dir>")?.into()),
         Some("model-test") => model_test(arg(2, "bozenai model-test <model_dir> <oracle_dir> <prompt>")?.into(), arg(3, "bozenai model-test <model_dir> <oracle_dir> <prompt>")?.into(), arg(4, "bozenai model-test <model_dir> <oracle_dir> <prompt>")?),
         Some("layer-test") => layer_test(arg(2, "bozenai layer-test <model_dir> <oracle_dir> <prompt>")?.into(), arg(3, "bozenai layer-test <model_dir> <oracle_dir> <prompt>")?.into(), arg(4, "bozenai layer-test <model_dir> <oracle_dir> <prompt>")?),
         Some("tok-test") => tok_test(arg(2, "bozenai tok-test <model_dir> <oracle_dir>")?.into(), arg(3, "bozenai tok-test <model_dir> <oracle_dir>")?.into()),

@@ -440,6 +440,25 @@ impl Engine for Flash {
     }
 }
 
+/// Qwen4 (dense): plain decode with each request's sampling (no MTP head, batching or vision yet).
+struct Qwen4 {
+    model: arch::qwen4::model::Model<'static>,
+    kernels: kernels::qwen4::Kernels,
+    scratch: arch::qwen4::model::Scratch,
+    dev: Device,
+}
+impl Engine for Qwen4 {
+    fn render(&self, msgs: &[(&str, &str)], thinking: bool, effort: tokenizer::Effort) -> String { tokenizer::chat_prompt(msgs, thinking, effort) }
+    fn generate(&mut self, req: GenReq<'_>, emit: &mut dyn FnMut(u32)) -> Result<GenStats, String> {
+        // greedy when the request has no sampling settings (spec_sampling's convention)
+        let mut sampler = match req.sampling {
+            Some((temp, top_p, top_k, seed)) => Sampler { temp, top_k: top_k as usize, top_p, rng: (seed as u64) | 1 },
+            None => Sampler { temp: 0.0, top_k: 1, top_p: 1.0, rng: 1 },
+        };
+        arch::qwen4::plain::generate(&self.model, &mut self.kernels, &self.dev, &self.scratch, req.ids, req.max_tokens, req.ctx, &mut sampler, emit)
+    }
+}
+
 struct Inkling {
     model: inkling2::Model<'static>,
     kernels: kernels::inkling2::Kernels,
@@ -610,6 +629,15 @@ pub fn load_for_generate(path: &Path, dev: &Device, ctx: usize, plain: Option<Sa
             scratch.ensure_prefill(dev, ctx)?;
             Ok(Box::new(Flash { model, mode, kernels: kernels::qwen4_exp::Kernels::new(dev.clone()), scratch, dev: dev.clone(), batch: None, store,
                                 image_token: config::vision(path), vit: None, merge: crate::vision::VisionCfg::load(path).merge, feat_cache: Vec::new() }))
+        }
+        Some((config::Arch::Qwen4, _)) => {
+            let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(path.join("config.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            let dims = arch::qwen4::dims::Dims::from_config(&cfg)?;
+            let store = Box::leak(Box::new(open_model(path, dev)?));
+            let model = arch::qwen4::model::Model::load(store, dims)?;
+            let mut scratch = arch::qwen4::model::Scratch::new(dev, prefill_chunk().min(ctx.max(1)))?;
+            scratch.ensure_prefill(dev, ctx)?;
+            Ok(Box::new(Qwen4 { model, kernels: arch::qwen4::dims::new_kernels(dev.clone()), scratch, dev: dev.clone() }))
         }
         Some((config::Arch::Qwen35, _)) => {
             let store = Box::leak(Box::new(open_model(path, dev)?));

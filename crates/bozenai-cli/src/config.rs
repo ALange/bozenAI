@@ -181,23 +181,26 @@ pub fn flag(a: &[String], on: &str, off: &str, cmd: &str, key: &str, default: bo
 /// One variant per architecture, each with its own kernel set (`kernels::<arch>`), model module and pipeline
 /// namespace. Nothing a kernel set needs is shared with another one.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Arch { Qwen, Qwen35, Inkling2, Unsupported }
+pub enum Arch { Qwen, Qwen35, Inkling2, Qwen4, Unsupported }
 impl Arch {
     pub fn label(self) -> &'static str {
         match self {
-            Arch::Qwen | Arch::Qwen35 | Arch::Inkling2 => "supported",
+            Arch::Qwen | Arch::Qwen35 | Arch::Inkling2 | Arch::Qwen4 => "supported",
             Arch::Unsupported => "unsupported",
         }
     }
     /// Architectures with a `kernels::<arch>` set and an `engine::load` arm.
-    pub fn implemented(self) -> bool { matches!(self, Arch::Qwen | Arch::Qwen35 | Arch::Inkling2) }
+    pub fn implemented(self) -> bool { matches!(self, Arch::Qwen | Arch::Qwen35 | Arch::Inkling2 | Arch::Qwen4) }
 }
 
 /// Architecture and human-readable model type of a parsed `config.json`.
 fn classify(c: &serde_json::Value) -> (Arch, String) {
     let Some(mt) = c["model_type"].as_str() else { return (Arch::Unsupported, "no model_type".into()) };
     match mt {
-        "qwen4_exp" => (Arch::Qwen, mt.into()),
+        // Qwen4-Exp and its renamed MoE sibling share one tensor layout
+        "qwen4_exp" | "qwen4_moe" => (Arch::Qwen, mt.into()),
+        // Qwen4 (dense): the depth, vocabulary and MLP width are read from the config; the block geometry must match the kernels
+        "qwen4" => match crate::arch::qwen4::dims::Dims::from_config(c) { Ok(_) => (Arch::Qwen4, mt.into()), Err(e) => (Arch::Unsupported, format!("{mt} ({e})")) },
         // the 27B text model: accept it only with the exact shape this engine's kernel set implements
         "qwen3_5" => if qwen35_shape_ok(&c["text_config"]) { (Arch::Qwen35, mt.into()) } else { (Arch::Unsupported, format!("{mt} (unexpected text_config shape)")) },
         "inkling2_loop" => if inkling2_shape_ok(&c["text_config"]) { (Arch::Inkling2, mt.into()) } else { (Arch::Unsupported, format!("{mt} (unexpected text_config shape)")) },
@@ -401,6 +404,21 @@ pub fn cmd_config(a: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen4_family() {
+        // qwen4_moe is the renamed Qwen4-Exp layout
+        assert_eq!(classify(&serde_json::json!({"model_type": "qwen4_moe"})).0, Arch::Qwen);
+        // qwen4 (dense) is gated on the block geometry the kernels implement; depth / vocab / MLP width are free
+        let t = serde_json::json!({"hidden_size": 2560, "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256,
+            "linear_num_key_heads": 16, "linear_num_value_heads": 48, "num_hidden_layers": 12, "vocab_size": 248320, "intermediate_size": 8192,
+            "indexer_n_heads": 4, "indexer_head_dim": 128, "rope_parameters": {"partial_rotary_factor": 0.25, "rope_theta": 1e7}});
+        assert_eq!(classify(&serde_json::json!({"model_type": "qwen4", "text_config": t})).0, Arch::Qwen4);
+        let mut wide = t.clone(); wide["hidden_size"] = 5120.into();
+        let (a, why) = classify(&serde_json::json!({"model_type": "qwen4", "text_config": wide}));
+        assert_eq!(a, Arch::Unsupported); assert!(why.contains("hidden_size = 5120"), "{why}");
+        assert_eq!(classify(&serde_json::json!({"model_type": "qwen4"})).0, Arch::Unsupported);
+    }
 
     #[test]
     fn detect() {

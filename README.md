@@ -123,6 +123,7 @@ Raw outputs, methodology and the chart generator are in [`bench/results/`](bench
 | **Qwen3.8-Flash-Next** | `qwen4_exp`: 48-layer hybrid MoE (gated-delta-net + sparse attention, 512 experts, hyper-connections, MTP) | MLX affine 6-bit (`oQ6e-mtp`) or GGUF; auto-derived 4-bit sidecars | **up to 1M** (native 256k) | Main target, fastest; images; `--concurrency` |
 | **Qwen3.8-27B** | `qwen3_5`: dense, 48 gated-delta-net + 16 full-attention layers, MTP | MLX affine 4-bit (g64) or GGUF | 256k | Supported; images; `--concurrency` |
 | **Inkling-2-Mini** | `inkling2_loop`: 24-layer looped MoE (layers 6-17 run 3 times), 128 experts top-8, relative-band attention, nvfp4/mxfp8 experts, DSpark drafter | MLX oQ8 (8-bit affine trunk, native nvfp4/mxfp8 experts) | 1M | Supported; images; `--concurrency` ([docs/inkling2.md](docs/inkling2.md)) |
+| **Qwen4 (dense)** | `qwen4`: gated-delta-net + QSA-indexed attention, 4-stream hyper-connections, dense SwiGLU MLP (transformers PR #51678) | MLX affine | 256k+ | Supported for the Flash-Next block geometry, text only, no `--concurrency` / MTP yet; verified against transformers on random-weight models, not on real weights ([docs/qwen4.md](docs/qwen4.md)) |
 
 Vision is detected from the checkpoint (`vision_config`): each model's vision tower (Qwen3-VL for the Qwen models,
 Inkling 2's own tower) runs on its own kernel set, image features are cached by content, and the prefix cache keys
