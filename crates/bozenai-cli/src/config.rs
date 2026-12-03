@@ -181,16 +181,16 @@ pub fn flag(a: &[String], on: &str, off: &str, cmd: &str, key: &str, default: bo
 /// One variant per architecture, each with its own kernel set (`kernels::<arch>`), model module and pipeline
 /// namespace. Nothing a kernel set needs is shared with another one.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Arch { Qwen, Qwen35, Inkling2, Qwen4, Unsupported }
+pub enum Arch { Qwen, Qwen35, Inkling2, Qwen4, EmbeddingGemma2, Unsupported }
 impl Arch {
     pub fn label(self) -> &'static str {
         match self {
-            Arch::Qwen | Arch::Qwen35 | Arch::Inkling2 | Arch::Qwen4 => "supported",
+            Arch::Qwen | Arch::Qwen35 | Arch::Inkling2 | Arch::Qwen4 | Arch::EmbeddingGemma2 => "supported",
             Arch::Unsupported => "unsupported",
         }
     }
     /// Architectures with a `kernels::<arch>` set and an `engine::load` arm.
-    pub fn implemented(self) -> bool { matches!(self, Arch::Qwen | Arch::Qwen35 | Arch::Inkling2 | Arch::Qwen4) }
+    pub fn implemented(self) -> bool { matches!(self, Arch::Qwen | Arch::Qwen35 | Arch::Inkling2 | Arch::Qwen4 | Arch::EmbeddingGemma2) }
 }
 
 /// Architecture and human-readable model type of a parsed `config.json`.
@@ -201,6 +201,8 @@ fn classify(c: &serde_json::Value) -> (Arch, String) {
         "qwen4_exp" | "qwen4_moe" => (Arch::Qwen, mt.into()),
         // Qwen4 (dense): the depth, vocabulary and MLP width are read from the config; the block geometry must match the kernels
         "qwen4" => match crate::arch::qwen4::dims::Dims::from_config(c) { Ok(_) => (Arch::Qwen4, mt.into()), Err(e) => (Arch::Unsupported, format!("{mt} ({e})")) },
+        // EmbeddingGemma 2: multimodal embedding model (served on /v1/embeddings, not a chat model)
+        "embedding_gemma2" => match crate::arch::egemma2::model::TextDims::from_config(c) { Ok(_) => (Arch::EmbeddingGemma2, mt.into()), Err(e) => (Arch::Unsupported, format!("{mt} ({e})")) },
         // the 27B text model: accept it only with the exact shape this engine's kernel set implements
         "qwen3_5" => if qwen35_shape_ok(&c["text_config"]) { (Arch::Qwen35, mt.into()) } else { (Arch::Unsupported, format!("{mt} (unexpected text_config shape)")) },
         "inkling2_loop" => if inkling2_shape_ok(&c["text_config"]) { (Arch::Inkling2, mt.into()) } else { (Arch::Unsupported, format!("{mt} (unexpected text_config shape)")) },
@@ -404,6 +406,20 @@ pub fn cmd_config(a: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedding_gemma2() {
+        let t = serde_json::json!({"vocab_size": 262144, "hidden_size": 512, "intermediate_size": 2048, "num_hidden_layers": 24, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 256,
+            "hidden_size_per_layer_input": 512, "embedding_dim": 768, "sliding_window": 512, "rms_norm_eps": 1e-6,
+            "per_layer_config": {"05": {"head_dim": 512, "num_key_value_heads": 1}}});
+        let (a, mt) = classify(&serde_json::json!({"model_type": "embedding_gemma2", "text_config": t}));
+        assert_eq!(a, Arch::EmbeddingGemma2); assert_eq!(mt, "embedding_gemma2");
+        assert!(Arch::EmbeddingGemma2.implemented());
+        // an unusable geometry is refused with the reason
+        let mut bad = t.clone(); bad["hidden_size"] = serde_json::json!(500);
+        assert_eq!(classify(&serde_json::json!({"model_type": "embedding_gemma2", "text_config": bad})).0, Arch::Unsupported);
+        assert_eq!(classify(&serde_json::json!({"model_type": "embedding_gemma2"})).0, Arch::Unsupported);
+    }
 
     #[test]
     fn qwen4_family() {

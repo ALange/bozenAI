@@ -4460,7 +4460,7 @@ fn bench_remote(a: &[String], url: &str, so: (f32, f32, usize, u64), reps: usize
     Ok(())
 }
 
-const DEV_COMMANDS: &[&str] = &["dev", "batch-bench", "batch-test", "vision-pre-test", "vit-test", "bench-qmv-wide", "inspect", "qmv-test", "hc-test", "moe-test", "bench-gemm", "bench-qgemm", "bench-moe", "gdn-test", "bench-gdn", "profile-gdn", "attn-test", "bench-attn", "bench-dispatch", "inkling-test", "inkling-load", "ink-vit-test", "model-test", "layer-test", "tok-test", "tok-dump", "generate-dev", "profile-model", "moe-prefill-test", "hc-fused-test", "bench-moe-t", "bench-moe-prefill", "bench-moe-stages", "bench-hc-stages", "idx-test", "decode-bench", "mtp-accept", "spec-test", "verify-test", "row-diag", "prefill-test", "det-test", "pf-det", "chat-test", "bench-overlap", "bench-i8", "bench-dense-a8", "chunk-test", "bench-layout-i8", "bench-layout-in", "bench-qmv-mt", "bench-hc-prefill", "ppl", "bench-layout", "bench-moe-a8", "bench-bw", "bench-qmv", "q35-test", "q35-probe", "q35-recur", "q35-bench-qmv", "q35-bench-qverify", "qverify-unit", "qverify-probe", "attn-row-test", "verify-diff", "q35-profile", "q35-bench-attn", "q35-gqa-test", "q35-bench-a8", "q35-mtp-tf", "gguf-diff", "q4-test"];
+const DEV_COMMANDS: &[&str] = &["dev", "batch-bench", "batch-test", "vision-pre-test", "vit-test", "bench-qmv-wide", "inspect", "qmv-test", "hc-test", "moe-test", "bench-gemm", "bench-qgemm", "bench-moe", "gdn-test", "bench-gdn", "profile-gdn", "attn-test", "bench-attn", "bench-dispatch", "inkling-test", "inkling-load", "ink-vit-test", "model-test", "layer-test", "tok-test", "tok-dump", "generate-dev", "profile-model", "moe-prefill-test", "hc-fused-test", "bench-moe-t", "bench-moe-prefill", "bench-moe-stages", "bench-hc-stages", "idx-test", "decode-bench", "mtp-accept", "spec-test", "verify-test", "row-diag", "prefill-test", "det-test", "pf-det", "chat-test", "bench-overlap", "bench-i8", "bench-dense-a8", "chunk-test", "bench-layout-i8", "bench-layout-in", "bench-qmv-mt", "bench-hc-prefill", "ppl", "bench-layout", "bench-moe-a8", "bench-bw", "bench-qmv", "q35-test", "q35-probe", "q35-recur", "q35-bench-qmv", "q35-bench-qverify", "qverify-unit", "qverify-probe", "attn-row-test", "verify-diff", "q35-profile", "q35-bench-attn", "q35-gqa-test", "q35-bench-a8", "q35-mtp-tf", "gguf-diff", "q4-test", "eg2-tok-test", "eg2-test", "eg2-vision-test", "eg2-audio-test", "eg2-video-test"];
 
 const HELP: &str = "bozenai - fast local LLM inference on Apple Silicon (Metal)
 
@@ -4500,7 +4500,8 @@ fn help_for(cmd: &str) -> Option<&'static str> {
   is the target length of a slice (adaptive), BOZEN_ADMIT_ROWS fixes the slice size, BOZEN_ADMIT_DECODE_MS (default 20) the decode time between slices.
   OpenAI-compatible server. Per-request fields override the defaults: temperature, top_p, top_k, seed, max_tokens,
   stream, chat_template_kwargs.enable_thinking. Config section: [serve].
-  Live dashboard at http://HOST:PORT/ (JSON at /metrics, SSE at /metrics/stream). Requests queue while one runs.",
+  Live dashboard at http://HOST:PORT/ (JSON at /metrics, SSE at /metrics/stream). Requests queue while one runs.
+  An embedding model (EmbeddingGemma 2) is served on POST /v1/embeddings instead (text, image, audio, video frames; see docs/embedding-gemma2.md).",
         "benchmark" | "bench" => "bozenai benchmark [--model M] [--reps 2] [--max-tokens 400] [--ctx 1024,16384,65536] [--gen 300] [--temp T] [--top-p P] [--top-k K] [--no-calib]
 bozenai benchmark --url http://HOST:PORT [--model NAME] [--api-key KEY]   (same workload against another server)
 bozenai benchmark --url http://HOST:PORT --clients 1,2,4,8 [--per-client 4] [--client-ctx N]   (concurrent clients)
@@ -4510,6 +4511,7 @@ bozenai benchmark --url http://HOST:PORT --clients 1,2,4,8 [--per-client 4] [--c
   Config section: [benchmark].",
         "calib" => "bozenai calib [--model M] [--tokens 65536] [--out FILE] [--dirs DIRS]\n  Activation statistics (a few minutes) for the activation-weighted 4-bit expert and dense sidecars (~70 GB in\n  ~/.cache/bozenai, a few minutes, once). Normally automatic on the first start of chat / serve / benchmark; this\n  command forces a re-run. `--dirs` selects the calibration text (default: the repository sources + oMLX corpora).",
         "models" => "bozenai models\n  Lists model directories under `model_dirs` (config) with size, type and support status, and the .gguf files\n  found there (architecture, main quant type, whether they are converted yet).",
+        "embed" => "bozenai embed [--model M] [--json] [--image FILE]... [--audio WAV]... [--video-frames F1,F2,...]... TEXT...\n  Embeds each TEXT, each --image, each --audio clip (WAV) and each video (given as its frames) with an embedding model (EmbeddingGemma 2) and prints the vectors, or with several texts their cosine similarities.\n  `bozenai serve --model M` serves the same model on POST /v1/embeddings.",
         "convert" => "bozenai convert <model.gguf> [--out DIR]
   Converts a llama.cpp GGUF of a supported architecture (qwen35 = Qwen3.8-27B, qwen4exp = Qwen3.8-Flash-Next) into
   BozenAI's native format: every GGML type decodes (F32/F16/BF16, Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K..Q6_K, IQ1_S..IQ4_XS,
@@ -5137,6 +5139,48 @@ fn inkling_load(model: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
+/// `bozenai embed [--model M] [--json] TEXT...`: embed each text with an embedding model and print the vectors (or, with several texts,
+/// their pairwise cosine similarities).
+fn embed_cmd(a: &[String]) -> Result<(), String> {
+    let model = config::resolve_model(a)?;
+    if !matches!(config::arch(&model), Some((config::Arch::EmbeddingGemma2, _))) { return Err(format!("{}: not an embedding model", model.display())); }
+    let json = a.iter().any(|x| x == "--json");
+    let mut texts: Vec<String> = Vec::new();
+    let mut images: Vec<String> = Vec::new();
+    let (mut audios, mut videos): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut i = 2;
+    while i < a.len() { match a[i].as_str() { "--model" => i += 1, "--image" => { i += 1; images.push(a.get(i).cloned().ok_or("--image needs a file")?); }
+                                                "--audio" => { i += 1; audios.push(a.get(i).cloned().ok_or("--audio needs a WAV file")?); }
+                                                "--video-frames" => { i += 1; videos.push(a.get(i).cloned().ok_or("--video-frames needs a comma-separated list of image files")?); } "--json" | "--no-calib" => {} s if s.starts_with("--") => return Err(format!("unknown option {s}")), s => texts.push(s.to_string()) } i += 1; }
+    if texts.is_empty() && images.is_empty() && audios.is_empty() && videos.is_empty() { return Err("usage: bozenai embed [--model M] [--json] [--image FILE]... [--audio WAV]... [--video-frames F1,F2,...]... TEXT...".into()); }
+    let dev = metal_rt::Device::new()?;
+    let mut emb = arch::egemma2::engine::Embedder::load(&model, &dev)?;
+    emb.embed_text("warm-up")?;
+    let t0 = Instant::now();
+    let (mut vecs, mut n) = if texts.is_empty() { (Vec::new(), 0) } else { emb.embed_texts(&texts.iter().map(String::as_str).collect::<Vec<_>>())? };
+    for im in &images {
+        let (v, k) = emb.embed_image(&std::fs::read(im).map_err(|e| format!("{im}: {e}"))?)?;
+        vecs.push(v); n += k; texts.push(format!("[image {im}]"));
+    }
+    for au in &audios {
+        let (v, k) = emb.embed_audio(&std::fs::read(au).map_err(|e| format!("{au}: {e}"))?)?;
+        vecs.push(v); n += k; texts.push(format!("[audio {au}]"));
+    }
+    for vf in &videos {
+        let frames: Vec<Vec<u8>> = vf.split(',').map(|f| std::fs::read(f).map_err(|e| format!("{f}: {e}"))).collect::<Result<_, _>>()?;
+        let (v, k) = emb.embed_video(&frames)?;
+        vecs.push(v); n += k; texts.push(format!("[video of {} frames]", frames.len()));
+    }
+    eprintln!("{} input(s), {n} tokens, {:.1} ms", vecs.len(), t0.elapsed().as_secs_f64() * 1e3);
+    if json { println!("{}", serde_json::json!(vecs)); return Ok(()); }
+    for (t, v) in texts.iter().zip(&vecs) { println!("{:?}: {} dims  [{}, ...]", t.chars().take(48).collect::<String>(), v.len(), v.iter().take(6).map(|x| format!("{x:.4}")).collect::<Vec<_>>().join(", ")); }
+    if vecs.len() > 1 {
+        println!("cosine similarity:");
+        for (i, x) in vecs.iter().enumerate() { println!("  {}", vecs.iter().map(|y| format!("{:7.4}", x.iter().zip(y).map(|(p, q)| p * q).sum::<f32>())).collect::<Vec<_>>().join(" ")); let _ = i; }
+    }
+    Ok(())
+}
+
 fn main() {
     if let Err(e) = run() { eprintln!("error: {e}"); std::process::exit(1); }
 }
@@ -5191,11 +5235,17 @@ fn run() -> Result<(), String> {
         Some("inkling-test") => inkling_test(),
         Some("ink-vit-test") => ink_vit_test(arg(2, "bozenai ink-vit-test <model_dir> <oracle_dir> <image>")?.into(), arg(3, "oracle_dir")?.into(), arg(4, "image")?.into()),
         Some("inkling-load") => inkling_load(config::resolve_model(&a)?),
+        Some("eg2-tok-test") => arch::egemma2::dev::tok_test(Path::new(&arg(2, "bozenai eg2-tok-test <model_dir> <golden_dir>")?), Path::new(&arg(3, "golden_dir")?)),
+        Some("eg2-test") => arch::egemma2::dev::text_test(Path::new(&arg(2, "bozenai eg2-test <model_dir> <golden_dir>")?), Path::new(&arg(3, "golden_dir")?)),
+        Some("eg2-vision-test") => arch::egemma2::dev::vision_test(Path::new(&arg(2, "bozenai eg2-vision-test <model_dir> <golden_dir> <image>...")?), Path::new(&arg(3, "golden_dir")?), &a[4..]),
+        Some("eg2-audio-test") => arch::egemma2::dev::audio_test(Path::new(&arg(2, "bozenai eg2-audio-test <model_dir> <golden_dir> <wav>...")?), Path::new(&arg(3, "golden_dir")?), &a[4..]),
+        Some("eg2-video-test") => arch::egemma2::dev::video_test(Path::new(&arg(2, "bozenai eg2-video-test <model_dir> <golden_dir>")?), Path::new(&arg(3, "golden_dir")?)),
         Some("q4-test") => q4_test(arg(2, "bozenai q4-test <model_dir> <golden_dir>")?.into(), arg(3, "bozenai q4-test <model_dir> <golden_dir>")?.into()),
         Some("model-test") => model_test(arg(2, "bozenai model-test <model_dir> <oracle_dir> <prompt>")?.into(), arg(3, "bozenai model-test <model_dir> <oracle_dir> <prompt>")?.into(), arg(4, "bozenai model-test <model_dir> <oracle_dir> <prompt>")?),
         Some("layer-test") => layer_test(arg(2, "bozenai layer-test <model_dir> <oracle_dir> <prompt>")?.into(), arg(3, "bozenai layer-test <model_dir> <oracle_dir> <prompt>")?.into(), arg(4, "bozenai layer-test <model_dir> <oracle_dir> <prompt>")?),
         Some("tok-test") => tok_test(arg(2, "bozenai tok-test <model_dir> <oracle_dir>")?.into(), arg(3, "bozenai tok-test <model_dir> <oracle_dir>")?.into()),
         Some("tok-dump") => tok_dump(arg(2, "m")?.into(), arg(3, "f")?.into()),
+        Some("embed") => embed_cmd(&a),
         Some("generate") => chat(&a),
         Some("generate-dev") => generate(&a),
         Some("profile-model") => profile_model(arg(2, "bozenai profile-model <model_dir> [prefill_tokens]")?.into(), a.get(3).and_then(|v| v.parse().ok()).unwrap_or(2048)),

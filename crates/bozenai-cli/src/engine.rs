@@ -684,6 +684,7 @@ pub fn load_for_generate(path: &Path, dev: &Device, ctx: usize, plain: Option<Sa
             let image_token = if inkling2::vit::Vit::available(&store.ck) { config::vision(path) } else { None };
             Ok(Box::new(Inkling { model, kernels, scratch, state, dev: dev.clone(), ds, store, image_token, vit: None, feat_cache: Vec::new(), prefix_on: std::cell::Cell::new(false), batch: None }))
         }
+        Some((config::Arch::EmbeddingGemma2, mt)) => Err(format!("{}: {mt} is an embedding model, not a chat model; use `bozenai embed` or `bozenai serve` (POST /v1/embeddings)", path.display())),
         _ => match config::arch(path) {
             Some((a, mt)) => Err(format!("{}: {mt}: {} — no engine for it", path.display(), a.label())),
             None => Err(format!("{}: no readable config.json", path.display())),

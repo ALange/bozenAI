@@ -8,6 +8,7 @@
 //! Endpoints: `GET /v1/models`, `POST /v1/chat/completions`, `GET /` + `/dashboard` (HTML), `GET /metrics` (JSON),
 //! `GET /metrics/stream` (SSE, 1 Hz).
 
+pub mod embed;
 pub mod metrics;
 
 use crate::{config, engine, reasoning, tokenizer};
@@ -60,6 +61,7 @@ struct Shared {
 
 pub fn serve(a: &[String]) -> Result<(), String> {
     let model = config::resolve_model(a)?;
+    if matches!(config::arch(&model), Some((config::Arch::EmbeddingGemma2, _))) { return embed::serve(a, &model); }
     let port: u16 = config::opt_parse(a, "--port", "serve", "port", 8080)?;
     let host: String = config::opt(a, "--host", "serve", "host").unwrap_or("127.0.0.1".into());
     let conc: usize = config::opt_parse(a, "--concurrency", "serve", "concurrency", 1)?;
@@ -294,17 +296,17 @@ fn run_job(engine: &mut dyn engine::Engine, tk: &tokenizer::Tokenizer, ctx: usiz
     }
 }
 
-fn reply(s: &mut TcpStream, code: &str, ctype: &str, body: &str) {
+pub(crate) fn reply(s: &mut TcpStream, code: &str, ctype: &str, body: &str) {
     let _ = send(s, &format!("HTTP/1.1 {code}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{body}", body.len()));
 }
 
 /// One write + flush per message, so each SSE event goes out as a single TCP segment.
-fn send(s: &mut TcpStream, text: &str) -> bool { s.write_all(text.as_bytes()).is_ok() && s.flush().is_ok() }
+pub(crate) fn send(s: &mut TcpStream, text: &str) -> bool { s.write_all(text.as_bytes()).is_ok() && s.flush().is_ok() }
 
-fn err_json(msg: &str) -> String { serde_json::json!({"error": {"message": msg}}).to_string() }
+pub(crate) fn err_json(msg: &str) -> String { serde_json::json!({"error": {"message": msg}}).to_string() }
 
-fn handle(mut s: TcpStream, sh: &Shared) {
-    // read headers + body
+/// Read one HTTP request: (method, path with query, body). Refuses oversized bodies (413) and malformed heads.
+fn read_request(s: &mut TcpStream) -> Option<(String, String, String)> {
     let mut buf: Vec<u8> = Vec::new();
     let mut tmp = [0u8; 65536];
     let hdr_end = loop {
@@ -312,16 +314,21 @@ fn handle(mut s: TcpStream, sh: &Shared) {
         match s.read(&mut tmp) { Ok(0) | Err(_) => break 0, Ok(n) => buf.extend_from_slice(&tmp[..n]) }
         if buf.len() > 1 << 20 { break 0; }
     };
-    if hdr_end == 0 { return; }
+    if hdr_end == 0 { return None; }
     let head = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
     let mut lines = head.lines();
     let first = lines.next().unwrap_or("").to_string();
     let clen: usize = lines.filter_map(|l| { let (n, v) = l.split_once(':')?; if n.eq_ignore_ascii_case("content-length") { v.trim().parse().ok() } else { None } }).next().unwrap_or(0);
-    if clen > MAX_BODY { reply(&mut s, "413 Payload Too Large", "application/json", &err_json("request body too large")); return; }
+    if clen > MAX_BODY { reply(s, "413 Payload Too Large", "application/json", &err_json("request body too large")); return None; }
     while buf.len() < hdr_end + clen { match s.read(&mut tmp) { Ok(0) | Err(_) => break, Ok(n) => buf.extend_from_slice(&tmp[..n]) } }
     let body = String::from_utf8_lossy(&buf[hdr_end..]).to_string();
     let mut parts = first.split_whitespace();
-    let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    Some((parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string(), body))
+}
+
+fn handle(mut s: TcpStream, sh: &Shared) {
+    let Some((method, path, body)) = read_request(&mut s) else { return };
+    let (method, path) = (method.as_str(), path.as_str());
     let path_only = path.split('?').next().unwrap_or("");
     match (method, path_only) {
         ("GET", "/") | ("GET", "/dashboard") | ("GET", "/dashboard/") => reply(&mut s, "200 OK", "text/html; charset=utf-8", DASHBOARD),

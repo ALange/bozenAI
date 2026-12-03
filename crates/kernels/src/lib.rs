@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::ptr::NonNull;
 
 pub mod inkling2;
+pub mod egemma2;
 pub mod qwen4;
 pub mod qwen4_exp;
 pub mod qwen4_exp_vision;
