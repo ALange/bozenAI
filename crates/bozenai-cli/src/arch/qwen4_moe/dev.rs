@@ -170,7 +170,14 @@ pub fn dense_targets(l: usize, cats: &str) -> Vec<(String, std::ops::Range<usize
     let pre = format!("language_model.model.layers.{l}");
     let mut v = vec![];
     let attn = (l + 1) % 4 == 0;
-    if cats.split(',').any(|x| x == "gdn") && !attn { for n in ["in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b"] { v.push((format!("{pre}.linear_attn.{n}"), 0..2048)); } v.push((format!("{pre}.linear_attn.out_proj"), 2048..6144)); }
+    let has_ = |c: &str| cats.split(',').any(|x| x == c);
+    if !attn {
+        let g = has_("gdn");
+        if g || has_("gdnqkv") { v.push((format!("{pre}.linear_attn.in_proj_qkv"), 0..2048)); }
+        if g || has_("gdnz") { v.push((format!("{pre}.linear_attn.in_proj_z"), 0..2048)); }
+        if g || has_("gdnab") { for n in ["in_proj_a", "in_proj_b"] { v.push((format!("{pre}.linear_attn.{n}"), 0..2048)); } }
+        if g || has_("gdnout") { v.push((format!("{pre}.linear_attn.out_proj"), 2048..6144)); }
+    }
     if cats.split(',').any(|x| x == "attn") && attn { for n in ["q_proj", "k_proj", "v_proj", "indexer.index_qk_proj"] { v.push((format!("{pre}.self_attn.{n}"), 0..2048)); } v.push((format!("{pre}.self_attn.o_proj"), 2048..6144)); }
     if cats.split(',').any(|x| x == "shared") { for n in ["gate_proj", "up_proj"] { v.push((format!("{pre}.mlp.shared_expert.{n}"), 0..2048)); } v.push((format!("{pre}.mlp.shared_expert.down_proj"), 6144..6656)); }
     let has = |c: &str| cats.split(',').any(|x| x == c);

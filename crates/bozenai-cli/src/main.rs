@@ -1105,9 +1105,9 @@ impl SideWriter {
         self.f.write_all(&vec![0u8; pad]).unwrap(); self.off += pad;
         let at = self.off; self.f.write_all(data).unwrap(); self.off += data.len(); at
     }
-    fn add(&mut self, prefix: &str, w: &[u8], sc: &[u8], bi: &[u8], gs: u32) {
+    fn add(&mut self, prefix: &str, w: &[u8], sc: &[u8], bi: &[u8], gs: u32, bits: u32) {
         let (wo, so, bo) = (self.put(w), self.put(sc), self.put(bi));
-        self.idx.push(serde_json::json!({"prefix": prefix, "w": wo, "wl": w.len(), "s": so, "b": bo, "sl": sc.len(), "gs": gs}));
+        self.idx.push(serde_json::json!({"prefix": prefix, "w": wo, "wl": w.len(), "s": so, "b": bo, "sl": sc.len(), "gs": gs, "bits": bits}));
     }
     fn finish(mut self) {
         use std::io::Write;
@@ -1134,7 +1134,7 @@ fn load_sidecar(st: &mut Store, dev: &metal_rt::Device, path: &Path) -> Result<u
         let (Some(&so), Some(&bo)) = (st.aux_off.get(&format!("{prefix}.scales")), st.aux_off.get(&format!("{prefix}.biases"))) else { continue };
         unsafe { std::ptr::copy_nonoverlapping(m.as_ptr().add(g("s")), aux.add(so), g("sl")); std::ptr::copy_nonoverlapping(m.as_ptr().add(g("b")), aux.add(bo), g("sl")); }
         st.w_over.insert(format!("{prefix}.weight"), (bi, g("w")));
-        if let Some(o) = st.qc.over.as_object_mut() { o.insert(prefix, serde_json::json!({"bits": 4, "group_size": g("gs")})); }
+        if let Some(o) = st.qc.over.as_object_mut() { o.insert(prefix, serde_json::json!({"bits": e["bits"].as_u64().unwrap_or(4), "group_size": g("gs")})); }
         cnt += 1;
     }
     st.side.push(m);
@@ -1220,7 +1220,12 @@ fn quant_tensor(st: &Store, prefix: &str, tbits: u32, sink: Option<&mut SideWrit
                         }
                         if pack {
                             let dst = unsafe { std::slice::from_raw_parts_mut((optr + r * rowb_new) as *mut u8, rowb_new) };
-                            for i in 0..k / 2 { dst[i] = (codes[2 * i] & 15) | ((codes[2 * i + 1] & 15) << 4); }
+                            if tbits == 4 { for i in 0..k / 2 { dst[i] = (codes[2 * i] & 15) | ((codes[2 * i + 1] & 15) << 4); } }
+                            else {   // tbits-bit little-endian stream (the layout the kernels read for 6-bit weights)
+                                dst.iter_mut().for_each(|x| *x = 0);
+                                for i in 0..k { let bit = i * tbits as usize; let (by, sh) = (bit / 8, bit % 8); let v = ((codes[i] as u32) & ((1 << tbits) - 1)) << sh;
+                                    dst[by] |= v as u8; if by + 1 < rowb_new { dst[by + 1] |= (v >> 8) as u8; } }
+                            }
                         } else {
                             let dst = unsafe { std::slice::from_raw_parts_mut((wptr + r * rowb) as *mut u8, rowb) };
                             dst.iter_mut().for_each(|x| *x = 0);
@@ -1235,7 +1240,7 @@ fn quant_tensor(st: &Store, prefix: &str, tbits: u32, sink: Option<&mut SideWrit
     if let Some(w) = sink {
         let sl = rows * g * 2;
         let (scs, bis) = unsafe { (std::slice::from_raw_parts(sptr as *const u8, sl), std::slice::from_raw_parts(bptr as *const u8, sl)) };
-        w.add(&prefix, &out, scs, bis, gs as u32);
+        w.add(&prefix, &out, scs, bis, gs as u32, tbits);
     }
 }
 
@@ -1279,11 +1284,14 @@ fn requant_dense(st: &mut Store, lo: usize, hi: usize, cats: &str, tbits: u32, m
 /// `requant_dense` for Qwen4-35B-A3B (its own tensor list and statistics layout).
 fn requant_dense_moe(st: &mut Store, cats: &str, mut sink: Option<&mut SideWriter>, ds: Option<&Vec<Vec<f32>>>) {
     let t0 = Instant::now();
-    for l in 0..arch::qwen4_moe::model::LAYERS {
+    let tbits: u32 = std::env::var("BOZEN_D4_BITS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    // BOZEN_D4_LAYERS=lo-hi: only these layers (the others keep the checkpoint's 8-bit weights)
+    let (lo, hi) = std::env::var("BOZEN_D4_LAYERS").ok().and_then(|r| r.split_once('-').map(|(a, b)| (a.parse().unwrap_or(0), b.parse().unwrap_or(39)))).unwrap_or((0, 39));
+    for l in lo..=hi.min(arch::qwen4_moe::model::LAYERS - 1) {
         for (prefix, r) in arch::qwen4_moe::dev::dense_targets(l, cats) {
             if !st.ck.tensors.contains_key(&format!("{prefix}.weight")) || !st.aux_off.contains_key(&format!("{prefix}.scales")) { continue; }
             let hw = ds.map(|d| norm_weights(&d[l][r.clone()]));
-            quant_tensor(st, &prefix, 4, sink.as_deref_mut(), hw);
+            quant_tensor(st, &prefix, tbits, sink.as_deref_mut(), hw);
         }
     }
     eprintln!("[requant 4-bit dense ({cats}) Qwen4-35B-A3B{}: {:.0?}]", if ds.is_some() { ", activation-weighted" } else { "" }, t0.elapsed());
@@ -1312,21 +1320,26 @@ fn apply_requant_env(st: &mut Store, dev: &metal_rt::Device, model: &Path) {
         let no_calib = std::env::var("BOZEN_NO_CALIB").is_ok();
         let ds = if no_calib { None } else { arch::qwen4_moe::dev::load_dense_stats(&cache_dir(model).join("calib_dense.bin")) };
         if let Ok(cats) = std::env::var("BOZEN_REQD") { requant_dense_moe(st, &cats, None, ds.as_ref()); }   // simulation in the 8-bit container (quality tests)
-        let dcats = std::env::var("BOZEN_DENSE4").unwrap_or_else(|_| if no_calib { "off".into() } else if ds.is_some() { "gdn,shared,hcdown,hcinj".into() } else { "off".into() });
-        if !(dcats.is_empty() || dcats == "off" || dcats == "0") {
+        if let Ok(cats) = std::env::var("BOZEN_REQD6") { unsafe { std::env::set_var("BOZEN_D4_BITS", "6") }; requant_dense_moe(st, &cats, None, ds.as_ref()); unsafe { std::env::remove_var("BOZEN_D4_BITS") }; }
+        // 4-bit for the tensors that tolerate it, 6-bit for the sensitive ones (measured: 4-bit out-projection / shared / hc-down cost most of the loss)
+        for (var, tbits, def) in [("BOZEN_DENSE4", 4u32, "gdnqkv,gdnz,hcinj"), ("BOZEN_DENSE6", 6u32, "gdnout,shared,hcdown")] {
+            let dcats = std::env::var(var).unwrap_or_else(|_| if no_calib || ds.is_none() { "off".into() } else { def.into() });
+            if dcats.is_empty() || dcats == "off" || dcats == "0" { continue; }
             let tag = if ds.is_some() { "aw" } else { "ls" };
-            let dpath = cache_dir(model).join(format!("dense4_{}_{tag}_v1.bin", dcats.replace(',', "+")));
+            let dpath = cache_dir(model).join(format!("dense{tbits}_{}_{tag}_v1.bin", dcats.replace(',', "+")));
             if !dpath.exists() {
-                eprintln!("[building 4-bit dense weights ({dcats}, {}) -> {} (one time)]", if ds.is_some() { "activation-weighted" } else { "unweighted" }, dpath.display());
+                eprintln!("[building {tbits}-bit dense weights ({dcats}, {}) -> {} (one time)]", if ds.is_some() { "activation-weighted" } else { "unweighted" }, dpath.display());
                 let tmp = dpath.with_extension("tmp");
                 let mut w = SideWriter { f: std::fs::File::create(&tmp).expect("create sidecar"), off: 0, idx: vec![] };
+                unsafe { std::env::set_var("BOZEN_D4_BITS", tbits.to_string()) };
                 requant_dense_moe(st, &dcats, Some(&mut w), ds.as_ref());
+                unsafe { std::env::remove_var("BOZEN_D4_BITS") };
                 w.finish();
                 std::fs::rename(&tmp, &dpath).expect("rename sidecar");
             }
-            match load_sidecar(st, dev, &dpath) { Ok(n) => eprintln!("[4-bit dense: {n} tensors from {}]", dpath.display()), Err(e) => eprintln!("[4-bit dense: could not load {}: {e}]", dpath.display()) }
-            if !st.w_over.is_empty() { if let Err(e) = st.rebuild_regions(dev) { eprintln!("[region buffers failed: {e}]"); } }
+            match load_sidecar(st, dev, &dpath) { Ok(n) => eprintln!("[{tbits}-bit dense: {n} tensors from {}]", dpath.display()), Err(e) => eprintln!("[{tbits}-bit dense: could not load {}: {e}]", dpath.display()) }
         }
+        if !st.w_over.is_empty() { if let Err(e) = st.rebuild_regions(dev) { eprintln!("[region buffers failed: {e}]"); } }
         return;
     }
     // --no-calib: the checkpoint's own weights; no sidecar is built, loaded or reused

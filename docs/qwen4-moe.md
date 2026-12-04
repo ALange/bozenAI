@@ -58,15 +58,31 @@ Concurrent clients (aggregate tok/s, 1 / 2 / 4 / 8): bozenai 227 / 292 / 415 / 5
 Status: ahead in decode at every context and up to 4 clients, prefill 3-5% behind from 4k, within 1.5% at 8 clients.
 Older oMLX 0.8.4 numbers (Qwen4-Exp loader; first without MTP) are in the sibling result directories.
 
-## 4-bit dense weights
+## Mixed 4/6-bit dense weights
 
-Decode at 8-bit dense weights is bound by weight bytes (about 2.2 GB per token against 0.5 GB of expert reads), so the GDN, shared-expert
-and hyper-connection down / injection tensors are re-quantized to 4 bits (activation-weighted least squares, `calib_dense.bin` from
-`bozenai calib`, run automatically on first use: ~30 s; sidecar `dense4_gdn+shared+hcdown+hcinj_aw_v1.bin`, ~20 s once).
-`BOZEN_DENSE4=off` (or `--no-calib`) keeps the checkpoint's 8-bit weights; `BOZEN_DENSE4=gdn,shared,hcdown,hcinj,attn,hcup` selects tensors.
-Measured on the same MLX reference (teacher-forced, 6144 tokens): Python source NLL 0.3745 (8-bit) -> 0.3689, top-1 vs MLX 98.2% -> 96.9%;
-documentation text NLL 1.1200 -> 1.1343 (+1.3%), top-1 93.4% -> 90.4%. `hcup` (the K=256 up projection) costs +0.03 NLL and `attn` +0.007,
-so both stay 8-bit. Decode +9% (code 241 -> 262, prose 207 -> 225), prefill +4%.
+Decode at 8-bit dense weights is bound by weight bytes (about 2.2 GB per token against 0.5 GB of expert reads), so the dense tensors are
+re-quantized (activation-weighted least squares from `calib_dense.bin`, made by `bozenai calib`, automatic on first use: ~30 s; sidecars
+~20 s once in `~/.cache/bozenai/<model>/`). Which tensor tolerates how many bits was measured one tensor class at a time against the MLX
+reference (teacher-forced NLL, 6144 tokens; documentation text, 8-bit baseline 1.1200, MLX 1.1275):
+
+| tensor class (all layers) | 4-bit | 6-bit |
+|---|---|---|
+| GDN qkv | +0.0074 | |
+| GDN z | +0.0035 | |
+| GDN out-projection | +0.0063 | |
+| shared expert | +0.0053 | |
+| HC down | +0.0055 | |
+| HC injection | +0.0023 | |
+| HC up (K = 256) | +0.03 | |
+| attention q/k/v/o | +0.0065 | |
+| all of the above together | +0.0143 | +0.0026 .. +0.0048 |
+
+Default: **4-bit** `gdnqkv,gdnz,hcinj` (`BOZEN_DENSE4`) and **6-bit** `gdnout,shared,hcdown` (`BOZEN_DENSE6`); HC up, attention, the
+a/b projections and `lm_head` stay as in the checkpoint. Result: documentation NLL 1.1246 (MLX 8-bit reference 1.1275, bozenai 8-bit 1.1200),
+Python source NLL 0.3688 (MLX 0.3709, bozenai 8-bit 0.3745), top-1 agreement with MLX 92.2% / 97.5% (8-bit: 93.4% / 98.2%).
+Decode +8% over 8-bit (code 260, prose 222 tok/s), prefill +4%. All-4-bit is slightly faster (code 261, prose 228) but costs +0.014 NLL.
+`BOZEN_DENSE4=off BOZEN_DENSE6=off` (or `--no-calib`) keeps the checkpoint's weights. `BOZEN_REQD` / `BOZEN_REQD6` simulate a set in the 8-bit
+container for quality tests, `BOZEN_D4_LAYERS=lo-hi` restricts the layers (no layer range was clearly more sensitive).
 
 ## Notes
 
