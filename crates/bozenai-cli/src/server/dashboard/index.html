@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bozenai · live</title>
+<link rel="stylesheet" href="/dashboard.css">
+</head>
+<body>
+<header>
+  <h1>bozenai</h1>
+  <span class="model" id="model">—</span>
+  <span class="spacer"></span>
+  <span class="pill" id="status"><span class="dot"></span><span id="status-text">connecting</span></span>
+  <span class="pill" id="uptime">up —</span>
+  <button class="theme" id="keybtn" title="API key for this server" hidden>key</button>
+  <button class="theme" id="theme" title="Toggle light/dark">◐ theme</button>
+</header>
+<nav class="tabs"><button data-tab="dash" class="on">Dashboard</button><button data-tab="models">Models</button><button data-tab="chat">Chat</button><button data-tab="bench">Benchmark</button><button data-tab="logs">Logs</button></nav>
+<main>
+<div id="tab-dash">
+  <div id="alerts"></div>
+  <div class="toolbar"><label>Show <select id="f-model"><option value="">All models</option></select></label><span class="spacer"></span><button class="mbtn" id="conn-toggle">Connect ▾</button></div>
+  <section class="card" id="connect" hidden>
+    <h2>Connect <span>· OpenAI-compatible API</span></h2>
+    <div id="conn-body"></div>
+  </section>
+  <section class="tiles">
+    <div class="tile"><div class="label">Generating now</div><div class="value" id="t-gen">—<small>tok/s</small></div><div class="sub" id="t-gen-sub">&nbsp;</div></div>
+    <div class="tile"><div class="label">Decode speed (p50, last 20)</div><div class="value" id="t-dec">—<small>tok/s</small></div><div class="sub" id="t-tpr">&nbsp;</div></div>
+    <div class="tile"><div class="label">Prefill speed (p50)</div><div class="value" id="t-pf">—<small>tok/s</small></div><div class="sub">uncached prompts ≥ 256 tokens</div></div>
+    <div class="tile"><div class="label">Time to first token</div><div class="value" id="t-ttft">—<small>ms p50</small></div><div class="sub" id="t-ttft95">&nbsp;</div></div>
+    <div class="tile"><div class="label">Sequences</div><div class="value" id="t-act">—</div><div class="sub" id="t-act-sub">&nbsp;</div></div>
+    <div class="tile"><div class="label">Requests served</div><div class="value" id="t-req">—</div><div class="sub" id="t-req-sub">&nbsp;</div></div>
+    <div class="tile"><div class="label">Prefix-cache hit rate</div><div class="value" id="t-cache">—</div><div class="sub" id="t-cache-sub">&nbsp;</div></div>
+    <div class="tile"><div class="label">Memory free</div><div class="value" id="t-mem">—</div><div class="sub" id="t-mem-sub">&nbsp;</div></div>
+  </section>
+  <section class="charts">
+    <div class="card"><h2>Generated tokens per second <span>· last 10 min</span></h2><svg class="chart" id="c-gen"></svg><div class="tip"></div></div>
+    <div class="card"><h2>Prefill tokens per second <span>· last 10 min</span></h2><svg class="chart" id="c-pf"></svg><div class="tip"></div></div>
+    <div class="card"><h2>Sequences <span>· last 10 min</span></h2>
+      <div class="legend"><span><i style="background:var(--series-1)"></i>active</span><span><i style="background:var(--series-3)"></i>queued</span></div>
+      <svg class="chart" id="c-seq"></svg><div class="tip"></div></div>
+  </section>
+  <section class="sections">
+    <div class="card"><h2>Active sequences</h2><div id="active"></div></div>
+    <div class="card"><h2>Recent requests <span>· click a row for details</span></h2><div id="history"></div></div>
+  </section>
+</div>
+<div id="drawer" hidden><div class="dbg"></div><aside><button class="mbtn" id="d-close" style="float:right">Close</button><h2 id="d-title">Request</h2><div id="d-body"></div></aside></div>
+<div id="tab-chat" hidden>
+  <section class="card" id="chat">
+    <div class="head">
+      <select id="c-conv" title="saved chats"></select>
+      <button id="c-new">New</button><button id="c-ren">Rename</button><button id="c-del">Delete</button>
+      <span class="spacer"></span>
+      <label>model <select id="c-model"><option value="">(server default)</option></select></label>
+      <button id="c-cmp-toggle">Compare models</button>
+    </div>
+    <div class="head">
+      <label><input type="checkbox" id="c-think" checked> thinking</label>
+      <label>max tokens <input type="number" id="c-max" value="2048" min="1" step="256"></label>
+      <label>temp <input type="number" id="c-temp" value="0.7" min="0" max="2" step="0.1"></label>
+      <label>top-p <input type="number" id="c-topp" value="" placeholder="default" min="0" max="1" step="0.05"></label>
+      <label>top-k <input type="number" id="c-topk" value="" placeholder="default" min="0" step="1"></label>
+      <label>seed <input type="number" id="c-seed" value="" placeholder="random" step="1"></label>
+    </div>
+    <details id="c-sysbox"><summary>System prompt</summary><textarea id="c-sys" placeholder="Optional instructions for the whole conversation" style="width:100%;height:60px;margin-top:6px"></textarea></details>
+    <div id="msgs"></div>
+    <div class="pending" id="c-att" hidden></div>
+    <div class="row">
+      <input type="file" id="c-file" accept="image/*" hidden>
+      <button id="c-attach" title="Attach an image">📎</button>
+      <textarea id="c-in" placeholder="Message the model… (Enter sends, Shift+Enter for a new line)"></textarea>
+      <button class="primary" id="c-send">Send</button>
+      <button id="c-stop" disabled>Stop</button>
+    </div>
+    <div class="head" style="margin:8px 0 0"><button id="c-regen">Regenerate last</button><button id="c-edit">Edit last message</button></div>
+  </section>
+  <section class="card" id="cmp" hidden>
+    <h2>Compare two models <span>· the same prompt (and system prompt / sampling from above) goes to both at once</span></h2>
+    <div class="head"><label>A <select id="cmp-a"></select></label><label>B <select id="cmp-b"></select></label></div>
+    <div class="row"><textarea id="cmp-in" placeholder="Prompt for both models…"></textarea><button class="primary" id="cmp-run">Run both</button><button id="cmp-stop" disabled>Stop</button></div>
+    <div class="cols"><div class="msg" id="cmp-oa">—</div><div class="msg" id="cmp-ob">—</div></div>
+  </section>
+</div>
+<div id="tab-models" hidden>
+  <section class="card">
+    <h2>Models <span>· load, unload and configure; requests to an unloaded model load it automatically</span></h2>
+    <div id="mmem" style="font-size:12.5px;color:var(--text-secondary)">&nbsp;</div>
+    <div class="membar" id="mmembar"></div><div class="memleg" id="mmemleg"></div>
+    <div style="overflow-x:auto"><table class="mtbl"><thead><tr><th class="name">Model</th><th>Type</th><th>State</th><th>Memory</th><th>Load time</th><th>Decode p50</th><th>Requests</th><th>Activity</th><th></th></tr></thead><tbody id="mrows"></tbody></table></div>
+  </section>
+  <section class="card" style="margin-top:12px">
+    <h2>Server <span>· applies immediately and is saved in server.json</span></h2>
+    <div class="sgrid" id="srv-grid"></div>
+    <button class="mbtn primary" id="srv-apply">Apply</button><button class="mbtn" id="srv-unload" style="margin-left:6px">Unload all models</button><span id="srv-msg" style="font-size:12.5px;color:var(--text-secondary);margin-left:10px"></span>
+  </section>
+  <section class="card" id="mset" hidden>
+    <h2 id="mset-title">Settings</h2>
+    <div class="grid" id="mset-grid"></div>
+    <button class="mbtn primary" id="mset-apply">Apply</button><button class="mbtn" id="mset-close" style="margin-left:6px">Close</button><span id="mmsg"></span>
+  </section>
+</div>
+<div id="tab-bench" hidden>
+  <section class="card" id="bench">
+    <h2>Benchmark <span>· measures this server through its own API: time to first token and speeds at growing prompt sizes</span></h2>
+    <div class="sgrid">
+      <label>Model<select id="b-model"></select></label>
+      <label>Prompt sizes (tokens, comma separated)<input id="b-ctx" value="1000, 4000, 16000, 64000" style="width:100%"></label>
+      <label>Generated tokens<input id="b-gen" type="number" value="128" min="16" max="4096"></label>
+      <label>Repetitions<input id="b-rep" type="number" value="2" min="1" max="10"></label>
+    </div>
+    <div class="est">Synthetic random-word text, a fresh one for every run (the prefix cache never hits), so speculative decoding sees unpredictable text: expect lower decode speed than on code. Differs from the corpus used by <code>bozenai benchmark</code>. The first repetition of each size is the cold one.</div>
+    <button class="mbtn primary" id="b-run">Run benchmark</button><button class="mbtn" id="b-stop" disabled style="margin-left:6px">Stop</button><span id="b-msg" style="font-size:12.5px;color:var(--text-secondary);margin-left:10px"></span>
+    <div class="charts" style="margin-top:12px"><div class="card"><h2>Prefill tokens per second <span>· by prompt size</span></h2><svg class="chart" id="b-cpf"></svg><div class="tip"></div></div>
+      <div class="card"><h2>Decode tokens per second <span>· by prompt size</span></h2><svg class="chart" id="b-cdec"></svg><div class="tip"></div></div></div>
+    <div id="b-table"></div>
+  </section>
+  <section class="card" style="margin-top:12px"><h2>Saved runs <span>· kept in this browser</span></h2><div id="b-hist"></div></section>
+</div>
+<div id="tab-logs" hidden>
+  <section class="card">
+    <h2>Server log <span>· everything the server prints, newest at the bottom</span></h2>
+    <div class="toolbar"><input id="l-filter" placeholder="filter (text, model name, 'error')…" style="flex:1;max-width:340px"><label><input type="checkbox" id="l-follow" checked> follow</label><button class="mbtn" id="l-pause">Pause</button><button class="mbtn" id="l-dl">Download</button><span id="l-info" style="font-size:12px;color:var(--text-tertiary)"></span></div>
+    <pre id="logbox"></pre>
+  </section>
+</div>
+</main>
+<script src="/dashboard.js"></script>
+</body>
+</html>

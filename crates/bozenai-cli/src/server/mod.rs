@@ -9,6 +9,7 @@
 //! `GET /metrics/stream` (SSE, 1 Hz).
 
 pub mod embed;
+pub mod events;
 pub mod metrics;
 pub mod registry;
 
@@ -20,7 +21,9 @@ use std::sync::{mpsc, Arc, RwLock};
 use registry::{Handle, Kind, Registry};
 use std::time::{Duration, Instant};
 
-const DASHBOARD: &str = include_str!("dashboard.html");
+const DASHBOARD: &str = include_str!("dashboard/index.html");
+const DASHBOARD_CSS: &str = include_str!("dashboard/app.css");
+const DASHBOARD_JS: &str = include_str!("dashboard/app.js");
 /// Request bodies above this are refused (base64 images in later versions are capped separately).
 const MAX_BODY: usize = 64 << 20;
 
@@ -36,7 +39,11 @@ pub struct Job {
     pub arrived: Instant,
     pub id: String,
     pub reply: mpsc::Sender<Event>,
+    /// the model serving it and how it was parameterised (dashboard metrics)
+    pub model: String,
+    pub meta: metrics::Meta,
 }
+impl Job { fn info(&self) -> metrics::ReqInfo { metrics::ReqInfo { id: self.id.clone(), model: self.model.clone(), meta: self.meta.clone() } } }
 
 pub enum Event {
     /// prompt accepted: token count, and whether the rendered prompt already opened a reasoning block
@@ -63,6 +70,8 @@ pub struct Shared {
 }
 
 pub fn serve(a: &[String]) -> Result<(), String> {
+    events::install();   // keep the process log for the dashboard's Logs tab
+    metrics::init("(no model loaded)", 0, 1);
     let port: u16 = config::opt_parse(a, "--port", "serve", "port", 8080)?;
     let host: String = config::opt(a, "--host", "serve", "host").unwrap_or("127.0.0.1".into());
     let conc: usize = config::opt_parse(a, "--concurrency", "serve", "concurrency", 1)?;
@@ -79,7 +88,10 @@ pub fn serve(a: &[String]) -> Result<(), String> {
     let api_key = config::opt(a, "--api-key", "serve", "api_key").filter(|k| !k.is_empty());
     let autoload = config::flag(a, "--autoload", "--no-autoload", "serve", "autoload", true);
     let idle_min: f64 = config::opt_parse(a, "--idle-unload", "serve", "idle_unload_minutes", 0.0)?;
-    let reg = Registry::new(defaults, budget, api_key.clone(), autoload);
+    let globals = registry::Globals { budget_gb: budget, autoload, idle_unload_min: idle_min };
+    let reg = Registry::new(defaults, globals, api_key.clone());
+    let flag_given = |names: &[&str]| a.iter().any(|x| names.contains(&x.as_str()));
+    reg.load_saved_globals(flag_given(&["--memory-gb"]), flag_given(&["--autoload", "--no-autoload"]), flag_given(&["--idle-unload"]));
     // --model (or `model` in the config) is loaded at start and answers requests that name no installed model
     let given = a.iter().any(|x| x == "--model") || config::get().values.contains_key("model");
     let preload = match config::resolve_model(a) { Ok(p) => Some(p), Err(e) if given => return Err(e), Err(_) => None };
@@ -92,8 +104,7 @@ pub fn serve(a: &[String]) -> Result<(), String> {
         reg.wait_ready(&name)?;   // as before: the server answers only once the model is ready (and a failed load stops it)
     }
     let listener = std::net::TcpListener::bind((host.as_str(), port)).map_err(|e| format!("bind {host}:{port}: {e}"))?;
-    metrics::init("(no model loaded)", 0, 1);
-    eprintln!("listening on http://{host}:{port}/v1  ({} installed models, memory budget {budget:.0} GB, autoload {})", reg.models_json()["models"].as_array().map(|m| m.len()).unwrap_or(0), if autoload { "on" } else { "off" });
+    eprintln!("listening on http://{host}:{port}/v1  ({} installed models, memory budget {:.0} GB, autoload {})", reg.models_json()["models"].as_array().map(|m| m.len()).unwrap_or(0), reg.globals().budget_gb, if reg.globals().autoload { "on" } else { "off" });
     eprintln!("dashboard:    http://{host}:{port}/   (load / unload models and change their settings there)");
     if api_key.is_some() { eprintln!("API key required for /v1/* and /admin/* (Authorization: Bearer ...)"); }
     else if host != "127.0.0.1" && host != "localhost" { eprintln!("warning: listening on {host} without --api-key: anyone who can reach this port can load and unload models"); }
@@ -109,7 +120,8 @@ pub fn serve(a: &[String]) -> Result<(), String> {
     std::thread::spawn(metrics::sampler);
     loop {
         std::thread::sleep(Duration::from_secs(30));
-        if idle_min > 0.0 { reg.sweep_idle(idle_min); }
+        let m = reg.globals().idle_unload_min;
+        if m > 0.0 { reg.sweep_idle(m); }
     }
 }
 
@@ -162,7 +174,7 @@ fn batch_loop(engine: &mut dyn engine::Engine, tk: &tokenizer::Tokenizer, ctx: u
             None => finish(l),
         }
     };
-    let fail = |job: &Job, e: String| { eprintln!("admission error: {e}"); metrics::failed(&job.id); let _ = job.reply.send(Event::Error("500 Internal Server Error", e)); };
+    let fail = |job: &Job, e: String| { eprintln!("admission error: {e}"); metrics::failed(&job.info(), 0, "500 Internal Server Error", &e); let _ = job.reply.send(Event::Error("500 Internal Server Error", e)); };
     loop {
         // 1. start admitting the next queued request (block only when nothing is running or being admitted)
         if admitting.is_none() && engine.batch_has_free() {
@@ -177,7 +189,7 @@ fn batch_loop(engine: &mut dyn engine::Engine, tk: &tokenizer::Tokenizer, ctx: u
                 }
             } else { rx.try_recv().ok() };
             if let Some(mut job) = next {
-                metrics::dequeued();
+                metrics::dequeued(&job.model);
                 let refs: Vec<(&str, &str)> = job.msgs.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect();
                 let prompt = engine.render(&refs, job.think, job.effort);
                 let open = reasoning::prompt_opens_thinking(&prompt);
@@ -195,10 +207,10 @@ fn batch_loop(engine: &mut dyn engine::Engine, tk: &tokenizer::Tokenizer, ctx: u
                 if bad.is_none() && ids.len() + job.max_tokens + 64 > ctx {
                     bad = Some(format!("prompt of {} tokens plus max_tokens exceeds the per-slot context of {ctx}", ids.len()));
                 }
-                if let Some(e) = bad { let _ = job.reply.send(Event::Error("400 Bad Request", e)); metrics::failed(&job.id); continue; }
+                if let Some(e) = bad { metrics::failed(&job.info(), ids.len(), "400 Bad Request", &e); let _ = job.reply.send(Event::Error("400 Bad Request", e)); continue; }
                 let _ = job.reply.send(Event::Started { prompt_tokens: ids.len(), open, chan });
                 let started = Instant::now();
-                metrics::begin(&job.id, ids.len(), job.max_tokens, started.duration_since(job.arrived).as_secs_f64());
+                metrics::begin(&job.info(), ids.len(), started.duration_since(job.arrived).as_secs_f64());
                 engine::LAST_CACHED.store(0, std::sync::atomic::Ordering::Relaxed);
                 let images = std::mem::take(&mut job.images);
                 if chunked {
@@ -245,7 +257,7 @@ fn batch_loop(engine: &mut dyn engine::Engine, tk: &tokenizer::Tokenizer, ctx: u
                 Ok(outs) => dispatch(&mut live, outs),
                 Err(e) => {
                     eprintln!("batched step error: {e}");
-                    for l in live.drain(..) { metrics::failed(&l.job.id); let _ = l.job.reply.send(Event::Error("500 Internal Server Error", e.clone())); }
+                    for l in live.drain(..) { metrics::failed(&l.job.info(), l.prompt, "500 Internal Server Error", &e); let _ = l.job.reply.send(Event::Error("500 Internal Server Error", e.clone())); }
                     return Err(e);
                 }
             }
@@ -265,17 +277,18 @@ fn run_job(engine: &mut dyn engine::Engine, tk: &tokenizer::Tokenizer, ctx: usiz
         let pad = engine.image_token().unwrap_or(u32::MAX);
         match crate::vision::expand_pads(&ids, pad, &job.images.iter().map(|i| i.n_tokens).collect::<Vec<_>>()) {
             Ok(x) => ids = x,
-            Err(e) => { let _ = job.reply.send(Event::Error("400 Bad Request", e)); metrics::failed(&job.id); return; }
+            Err(e) => { metrics::failed(&job.info(), ids.len(), "400 Bad Request", &e); let _ = job.reply.send(Event::Error("400 Bad Request", e)); return; }
         }
     }
     if ids.len() + job.max_tokens + 64 > ctx {
-        let _ = job.reply.send(Event::Error("400 Bad Request", format!("prompt of {} tokens plus max_tokens exceeds the context of {ctx}", ids.len())));
-        metrics::failed(&job.id);
+        let msg = format!("prompt of {} tokens plus max_tokens exceeds the context of {ctx}", ids.len());
+        metrics::failed(&job.info(), ids.len(), "400 Bad Request", &msg);
+        let _ = job.reply.send(Event::Error("400 Bad Request", msg));
         return;
     }
     let _ = job.reply.send(Event::Started { prompt_tokens: ids.len(), open, chan });
     let started = Instant::now();
-    metrics::begin(&job.id, ids.len(), job.max_tokens, started.duration_since(job.arrived).as_secs_f64());
+    metrics::begin(&job.info(), ids.len(), started.duration_since(job.arrived).as_secs_f64());
     engine::LAST_CACHED.store(0, std::sync::atomic::Ordering::Relaxed);
     let mut first: Option<f64> = None;
     let req = engine::GenReq { ids: &ids, max_tokens: job.max_tokens, ctx, sampling: job.sampling };
@@ -299,7 +312,7 @@ fn run_job(engine: &mut dyn engine::Engine, tk: &tokenizer::Tokenizer, ctx: usiz
         }
         Err(e) => {
             eprintln!("generation error: {e}");
-            metrics::failed(&job.id);
+            metrics::failed(&job.info(), ids.len(), "500 Internal Server Error", &e);
             let _ = job.reply.send(Event::Error("500 Internal Server Error", e));
         }
     }
@@ -315,7 +328,7 @@ pub(crate) fn send(s: &mut TcpStream, text: &str) -> bool { s.write_all(text.as_
 pub(crate) fn err_json(msg: &str) -> String { serde_json::json!({"error": {"message": msg}}).to_string() }
 
 /// Read one HTTP request: (method, path with query, body). Refuses oversized bodies (413) and malformed heads.
-fn read_request(s: &mut TcpStream) -> Option<(String, String, String, Option<String>)> {
+fn read_request(s: &mut TcpStream) -> Option<(String, String, String, Option<String>, Option<String>)> {
     let mut buf: Vec<u8> = Vec::new();
     let mut tmp = [0u8; 65536];
     let hdr_end = loop {
@@ -328,12 +341,13 @@ fn read_request(s: &mut TcpStream) -> Option<(String, String, String, Option<Str
     let mut lines = head.lines();
     let first = lines.next().unwrap_or("").to_string();
     let auth: Option<String> = head.lines().skip(1).filter_map(|l| { let (n, v) = l.split_once(':')?; if n.eq_ignore_ascii_case("authorization") { Some(v.trim().to_string()) } else { None } }).next();
+    let host: Option<String> = head.lines().skip(1).filter_map(|l| { let (n, v) = l.split_once(':')?; if n.eq_ignore_ascii_case("host") { Some(v.trim().to_string()) } else { None } }).next();
     let clen: usize = lines.filter_map(|l| { let (n, v) = l.split_once(':')?; if n.eq_ignore_ascii_case("content-length") { v.trim().parse().ok() } else { None } }).next().unwrap_or(0);
     if clen > MAX_BODY { reply(s, "413 Payload Too Large", "application/json", &err_json("request body too large")); return None; }
     while buf.len() < hdr_end + clen { match s.read(&mut tmp) { Ok(0) | Err(_) => break, Ok(n) => buf.extend_from_slice(&tmp[..n]) } }
     let body = String::from_utf8_lossy(&buf[hdr_end..]).to_string();
     let mut parts = first.split_whitespace();
-    Some((parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string(), body, auth))
+    Some((parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string(), body, auth, host))
 }
 
 fn pct_decode(x: &str) -> String {
@@ -354,10 +368,10 @@ fn full_snapshot(reg: &Registry) -> serde_json::Value {
 }
 
 fn handle(mut s: TcpStream, reg: &Arc<Registry>) {
-    let Some((method, path, body, auth)) = read_request(&mut s) else { return };
+    let Some((method, path, body, auth, host)) = read_request(&mut s) else { return };
     let (method, path) = (method.as_str(), path.as_str());
     let (path_only, query) = path.split_once('?').unwrap_or((path, ""));
-    let is_page = matches!(path_only, "/" | "/dashboard" | "/dashboard/");
+    let is_page = matches!(path_only, "/" | "/dashboard" | "/dashboard/" | "/dashboard.css" | "/dashboard.js");
     if !is_page && path_only != "/health" {
         if let Some(k) = &reg.api_key {
             let bearer = auth.as_deref().and_then(|h| h.strip_prefix("Bearer ")).map(|t| t == k).unwrap_or(false);
@@ -366,6 +380,8 @@ fn handle(mut s: TcpStream, reg: &Arc<Registry>) {
         }
     }
     match (method, path_only) {
+        ("GET", "/dashboard.css") => reply(&mut s, "200 OK", "text/css; charset=utf-8", DASHBOARD_CSS),
+        ("GET", "/dashboard.js") => reply(&mut s, "200 OK", "application/javascript; charset=utf-8", DASHBOARD_JS),
         ("GET", _) if is_page => reply(&mut s, "200 OK", "text/html; charset=utf-8", DASHBOARD),
         ("GET", "/health") => json_ok(&mut s, &serde_json::json!({"status": "ok", "loaded": reg.loaded_names()})),
         ("GET", "/metrics") => json_ok(&mut s, &full_snapshot(reg)),
@@ -392,6 +408,22 @@ fn handle(mut s: TcpStream, reg: &Arc<Registry>) {
             }
         }
         ("GET", "/admin/api/models") => json_ok(&mut s, &reg.models_json()),
+        ("GET", "/admin/api/server") => json_ok(&mut s, &reg.globals_json()),
+        ("PUT", "/admin/api/server") | ("POST", "/admin/api/server") => match serde_json::from_str::<serde_json::Value>(&body) {
+            Ok(v) => match reg.put_globals(&v) { Ok(r) => json_ok(&mut s, &r), Err(e) => reply(&mut s, "400 Bad Request", "application/json", &err_json(&e)) },
+            Err(_) => reply(&mut s, "400 Bad Request", "application/json", &err_json("invalid JSON")),
+        },
+        ("POST", "/admin/api/unload-all") => json_ok(&mut s, &serde_json::json!({"unloading": reg.unload_all()})),
+        ("GET", "/admin/api/info") => {
+            let mut v = reg.info_json();
+            v["base_url"] = serde_json::Value::String(format!("http://{}", host.as_deref().unwrap_or("127.0.0.1:8080")));
+            json_ok(&mut s, &v)
+        }
+        ("GET", "/admin/api/log") => {
+            let since: u64 = query.split('&').filter_map(|p| p.strip_prefix("since=")).next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let (lines, next) = events::since(since, 1000);
+            json_ok(&mut s, &serde_json::json!({"lines": lines, "next": next}));
+        }
         (m, p) if p.starts_with("/admin/api/models/") => {
             let rest = &p["/admin/api/models/".len()..];
             let Some((name, action)) = rest.rsplit_once('/') else { reply(&mut s, "404 Not Found", "application/json", &err_json("not found")); return };
@@ -399,6 +431,7 @@ fn handle(mut s: TcpStream, reg: &Arc<Registry>) {
             let res = match (m, action) {
                 ("POST", "load") => reg.load(&name).map(|_| serde_json::json!({"model": name, "state": "loading"})),
                 ("POST", "unload") => reg.unload(&name).map(|_| serde_json::json!({"model": name, "state": "unloading"})),
+                ("POST", "default") => reg.put_globals(&serde_json::json!({"default_model": name})),
                 ("PUT", "settings") | ("POST", "settings") => match serde_json::from_str::<serde_json::Value>(&body) { Ok(v) => reg.put_settings(&name, &v), Err(_) => Err("invalid JSON".into()) },
                 _ => { reply(&mut s, "404 Not Found", "application/json", &err_json("not found")); return; }
             };
@@ -507,8 +540,9 @@ fn chat(mut s: TcpStream, sh: &Shared, req: serde_json::Value) {
     let id = format!("chatcmpl-{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let (rtx, rrx) = mpsc::channel::<Event>();
-    metrics::queued();
-    if sh.tx.send(Job { msgs, think, effort, max_tokens, sampling, images, arrived: Instant::now(), id: id.clone(), reply: rtx }).is_err() {
+    metrics::queued(&sh.mname);
+    let meta = metrics::Meta { temperature: temp, top_p, top_k, seed, max_tokens, think, stream, images: images.len(), greedy: sampling.is_none() };
+    if sh.tx.send(Job { msgs, think, effort, max_tokens, sampling, images, arrived: Instant::now(), id: id.clone(), reply: rtx, model: sh.mname.clone(), meta }).is_err() {
         reply(&mut s, "503 Service Unavailable", "application/json", &err_json("engine stopped")); return;
     }
     let (prompt_tokens, open, chan) = match rrx.recv() {

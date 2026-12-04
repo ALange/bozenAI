@@ -39,6 +39,12 @@ GET  /admin/api/models                      registry: memory budget, every model
 POST /admin/api/models/NAME/load            start loading (evicts others if needed)
 POST /admin/api/models/NAME/unload          unload once its running requests finish
 PUT  /admin/api/models/NAME/settings        {"temperature": 0.7, "ctx": 131072}  -> {"settings": ..., "reload_needed": ["ctx"]}
+POST /admin/api/models/NAME/default         answer requests that name no installed model with this one
+GET  /admin/api/server                      server-wide settings: memory_gb, autoload, idle_unload_minutes, default_model, api_key_required
+PUT  /admin/api/server                      {"memory_gb": 200, "idle_unload_minutes": 30}  applied immediately, saved in server.json
+POST /admin/api/unload-all                  unload every loaded model once its requests finish
+GET  /admin/api/info                        base URL, loaded / installed models by kind, whether a key is needed (the dashboard's Connect card)
+GET  /admin/api/log?since=N                 the server's stderr (loads, evictions, calibration, errors) from line N: {"lines": [...], "next": N}
 GET  /v1/models                             OpenAI list with "loaded" and "type" (chat / embedding)
 ```
 
@@ -50,3 +56,19 @@ load-time settings) and the Chat tab has a model selector. Link straight to a mo
 * The memory estimate is the weight size on disk; the KV cache of a large `ctx` is not counted, so leave headroom in `--memory-gb`.
 * The aggregate request metrics (tiles, charts, request log) are process-wide, not per model; the prefix-cache budget (`prefix_cache_gb`, default 24 GB of host memory) is per model.
 * Several environment-variable tuning knobs (`BOZEN_*`) are read once per process and cannot differ per model.
+
+
+## Dashboard tour
+
+- **Dashboard**: tiles and charts for the whole server or one model (the *Show* box), alerts (memory budget above 90 %, system memory low, requests
+  queued for more than 30 s, failed requests, a model that failed to load), a Connect card with copy-ready curl / OpenAI SDK snippets, active
+  sequences and the request log. Click a request for its detail (model, sampling parameters, tokens, cache hit, queue / TTFT / prefill / decode, finish
+  reason or error message). Failed requests are in the log with their message; prompts and replies are never stored.
+- **Models**: a stacked memory bar (one colour per loaded model; sizes are weights plus the KV cache for the configured context and slots), load
+  phase and elapsed time while loading, per-model decode speed and request counts, load / unload / make default, settings with a live memory estimate
+  that warns when the model would not fit, and the **Server** card (memory budget, idle unload, default model, autoload, "Unload all").
+- **Chat**: saved conversations (kept in the browser), system prompt, top-p / top-k / seed, regenerate, edit last message, markdown with copy
+  buttons, per-message speed, and **Compare models** (one prompt to two models at once).
+- **Benchmark**: prompt-size sweep through the server's own API (TTFT, prefill and decode speed, cold and hot runs, saved runs to compare, CSV).
+  Uses random-word text so the prefix cache never hits and speculative decoding gets unpredictable text: decode is lower than on code.
+- **Logs**: live tail of everything the server prints, with filter, pause and download.
