@@ -134,6 +134,11 @@ pub fn profile_model(model: std::path::PathBuf, prefill: usize) -> Result<(), St
     for (k_, v) in rows { println!("  {k_:<18} {:9.2} ms  {:5.1}%", v * 1e3, v / tot * 100.0); }
     println!("  {:<18} {:9.2} ms  => {:.0} tok/s", "TOTAL", tot * 1e3, prefill as f64 / tot);
     // decode at context = prefill
+    { seq.reset(); run_pre(&m, &mut k, &mut seq)?; m.forward(&mut k, &toks[pre..], &sc, &mut seq, None)?;
+      let c0 = kernels::DISPATCHES.load(std::sync::atomic::Ordering::Relaxed);
+      let t0 = std::time::Instant::now(); m.forward_opt(&mut k, &[1234], &sc, &mut seq, None, true)?;
+      println!("one decode step: {} dispatches, wall {:.2} ms", kernels::DISPATCHES.load(std::sync::atomic::Ordering::Relaxed) - c0, t0.elapsed().as_secs_f64() * 1e3); }
+    super::model::STAGE_DISP.lock().unwrap().clear();
     println!("=== DECODE (1 token, context {prefill}): per-stage GPU time");
     seq.reset(); run_pre(&m, &mut k, &mut seq)?; m.forward(&mut k, &toks[pre..], &sc, &mut seq, None)?;
     let mut best: Option<std::collections::BTreeMap<String, f64>> = None;
@@ -143,6 +148,80 @@ pub fn profile_model(model: std::path::PathBuf, prefill: usize) -> Result<(), St
     let mut rows: Vec<_> = r.iter().collect(); rows.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap());
     for (k_, v) in rows { println!("  {k_:<18} {:9.3} ms  {:5.1}%", v * 1e3, v / tot * 100.0); }
     println!("  {:<18} {:9.3} ms  => {:.1} tok/s (sum of stage GPU times; excludes CPU/launch gaps)", "TOTAL", tot * 1e3, 1.0 / tot);
+    { let n = super::model::STAGE_DISP.lock().unwrap(); let runs = 6.0; println!("dispatches per decode step by stage: {}", n.iter().map(|(k, v)| format!("{k}={:.0}", *v as f64 / runs)).collect::<Vec<_>>().join(", ")); }
     Ok(())
 }
 
+/// Per-layer dense calibration statistics: [mix 2048 | out-proj input 4096 | shared-down input 512 | hc normed 8192 | hc act 256 | count].
+pub const DSTAT_W: usize = 2048 + 4096 + 512 + 8192 + 256 + 1;
+pub const LAYERS: usize = super::model::LAYERS;
+
+pub fn stats_complete(path: &Path) -> bool { std::fs::metadata(path).map(|m| m.len() as usize == LAYERS * DSTAT_W * 4).unwrap_or(false) }
+
+pub fn load_dense_stats(path: &Path) -> Option<Vec<Vec<f32>>> {
+    let b = std::fs::read(path).ok()?;
+    if b.len() != LAYERS * DSTAT_W * 4 { return None; }
+    let f: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    Some(f.chunks_exact(DSTAT_W).map(|x| x.to_vec()).collect())
+}
+
+/// Dense tensors of layer `l` by category with the slice of the statistics that weights their input channels.
+pub fn dense_targets(l: usize, cats: &str) -> Vec<(String, std::ops::Range<usize>)> {
+    let pre = format!("language_model.model.layers.{l}");
+    let mut v = vec![];
+    let attn = (l + 1) % 4 == 0;
+    if cats.split(',').any(|x| x == "gdn") && !attn { for n in ["in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b"] { v.push((format!("{pre}.linear_attn.{n}"), 0..2048)); } v.push((format!("{pre}.linear_attn.out_proj"), 2048..6144)); }
+    if cats.split(',').any(|x| x == "attn") && attn { for n in ["q_proj", "k_proj", "v_proj", "indexer.index_qk_proj"] { v.push((format!("{pre}.self_attn.{n}"), 0..2048)); } v.push((format!("{pre}.self_attn.o_proj"), 2048..6144)); }
+    if cats.split(',').any(|x| x == "shared") { for n in ["gate_proj", "up_proj"] { v.push((format!("{pre}.mlp.shared_expert.{n}"), 0..2048)); } v.push((format!("{pre}.mlp.shared_expert.down_proj"), 6144..6656)); }
+    let has = |c: &str| cats.split(',').any(|x| x == c);
+    let hc_all = has("hc");
+    for b in ["attn_hyper_connection", "mlp_hyper_connection"] {
+        if hc_all || has("hcdown") { v.push((format!("{pre}.{b}.input_mix_weight_down"), 6656..14848)); }
+        if hc_all || has("hcinj") { v.push((format!("{pre}.{b}.block_inject_weight"), 6656..14848)); }
+        if hc_all || has("hcup") { v.push((format!("{pre}.{b}.input_mix_weight_up"), 14848..15104)); }
+    }
+    v
+}
+
+/// `bozenai calib` for this architecture: run calibration text through the exact (8-bit dense) model and accumulate, per layer, the sum of
+/// squares of the inputs of the dense projections (the MLP block's buffers stand in for both blocks of a layer, as for Flash Next).
+/// Writes `calib_dense.bin` into `out_dir`.
+pub fn calibrate_dense(model: &Path, n_tok: usize, out: &Path) -> Result<(), String> {
+    unsafe { std::env::set_var("BOZEN_DENSE4", "off"); std::env::remove_var("BOZEN_REQD"); }
+    let tk = crate::tokenizer::Tokenizer::load(model)?;
+    let mut ids = tk.encode(crate::CALIB_CORPUS); ids.truncate(n_tok);
+    if ids.is_empty() { return Err("calibration corpus produced no tokens".into()); }
+    let dev = metal_rt::Device::new()?;
+    let st = crate::open_model(model, &dev)?;
+    let m = super::model::Model::load(&st)?;
+    eprintln!("[calibration: {} tokens]", ids.len());
+    let chunk = super::model::prefill_chunk().min(4096);
+    let mut k = kernels::qwen4_moe::Kernels::new(dev.clone());
+    let mut sc = super::model::Scratch::new(&dev, chunk)?;
+    sc.ensure_prefill(&dev, ids.len() + 512)?;
+    let mut seq = super::model::SeqState::new(&dev, ids.len() + 512)?;
+    let mut dstats: Vec<Vec<f32>> = vec![vec![0.0; DSTAT_W]; LAYERS];
+    let t0 = std::time::Instant::now();
+    for (ci, c) in ids.chunks(chunk).enumerate() {
+        let t = c.len();
+        let mut cb = |li: usize, sc: &super::model::Scratch| {
+            let bfv = |b: &metal_rt::Buffer, n: usize| -> Vec<f32> { metal_rt::read_bytes(b, n * 2).chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect() };
+            let ds = &mut dstats[li];
+            let acc = |dst: &mut [f32], v: &[f32], w: usize| { for row in v.chunks_exact(w) { for (d, x) in dst.iter_mut().zip(row) { *d += x * x; } } };
+            acc(&mut ds[0..2048], &bfv(&sc.mixed, t * 2048), 2048);
+            let o = if (li + 1) % 4 == 0 { bfv(&sc.attn.gated, t * 4096) } else { bfv(&sc.gdn.normed, t * 4096) };
+            acc(&mut ds[2048..6144], &o, 4096);
+            acc(&mut ds[6144..6656], &bfv(&sc.moe.sact, t * 512), 512);
+            acc(&mut ds[6656..14848], &bfv(&sc.hc.normed, t * 8192), 8192);
+            acc(&mut ds[14848..15104], &bfv(&sc.hc.act, t * 256), 256);
+            ds[15104] += t as f32;
+        };
+        m.forward(&mut k, c, &sc, &mut seq, Some(&mut cb))?;
+        eprintln!("[calibration chunk {} ({} tokens) done, {:.0?}]", ci + 1, t, t0.elapsed());
+    }
+    if let Some(dir) = out.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
+    let db: Vec<u8> = dstats.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(out, db).map_err(|e| e.to_string())?;
+    println!("dense calibration statistics written to {}", out.display());
+    Ok(())
+}

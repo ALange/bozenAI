@@ -1276,6 +1276,19 @@ fn requant_dense(st: &mut Store, lo: usize, hi: usize, cats: &str, tbits: u32, m
     eprintln!("[requant {tbits}-bit dense ({cats}) layers {lo}-{hi}{}: {:.0?}]", if ds.is_some() { ", activation-weighted" } else { "" }, t0.elapsed());
 }
 
+/// `requant_dense` for Qwen4-35B-A3B (its own tensor list and statistics layout).
+fn requant_dense_moe(st: &mut Store, cats: &str, mut sink: Option<&mut SideWriter>, ds: Option<&Vec<Vec<f32>>>) {
+    let t0 = Instant::now();
+    for l in 0..arch::qwen4_moe::model::LAYERS {
+        for (prefix, r) in arch::qwen4_moe::dev::dense_targets(l, cats) {
+            if !st.ck.tensors.contains_key(&format!("{prefix}.weight")) || !st.aux_off.contains_key(&format!("{prefix}.scales")) { continue; }
+            let hw = ds.map(|d| norm_weights(&d[l][r.clone()]));
+            quant_tensor(st, &prefix, 4, sink.as_deref_mut(), hw);
+        }
+    }
+    eprintln!("[requant 4-bit dense ({cats}) Qwen4-35B-A3B{}: {:.0?}]", if ds.is_some() { ", activation-weighted" } else { "" }, t0.elapsed());
+}
+
 fn requant_experts(st: &mut Store, lo: usize, hi: usize, tbits: u32, mut sink: Option<&mut SideWriter>, stats: Option<&Vec<ExpertStats>>) {
     let t0 = Instant::now();
     let pack = sink.is_some();
@@ -1293,7 +1306,29 @@ const DEFAULT_EXP4_CALIB: &str = "0-47";
 const DEFAULT_EXP4: &str = "24-47";   // 4-bit routed experts for these layers (quality-neutral, see memory notes); BOZEN_EXP4=off disables
 fn apply_requant_env(st: &mut Store, dev: &metal_rt::Device, model: &Path) {
     // the 4-bit sidecars and their calibration statistics belong to the qwen4_exp weights; never transform another architecture's
-    if !matches!(config::arch(model), Some((config::Arch::Qwen, _))) { return; }
+    let is_moe4 = matches!(config::arch(model), Some((config::Arch::Qwen4Moe, _)));
+    if !matches!(config::arch(model), Some((config::Arch::Qwen, _))) && !is_moe4 { return; }
+    if is_moe4 {   // Qwen4-35B-A3B: 4-bit copies of the dense GDN / shared-expert / hyper-connection tensors (calibrated), routed experts are 4-bit already
+        let no_calib = std::env::var("BOZEN_NO_CALIB").is_ok();
+        let ds = if no_calib { None } else { arch::qwen4_moe::dev::load_dense_stats(&cache_dir(model).join("calib_dense.bin")) };
+        if let Ok(cats) = std::env::var("BOZEN_REQD") { requant_dense_moe(st, &cats, None, ds.as_ref()); }   // simulation in the 8-bit container (quality tests)
+        let dcats = std::env::var("BOZEN_DENSE4").unwrap_or_else(|_| if no_calib { "off".into() } else if ds.is_some() { "gdn,shared,hcdown,hcinj".into() } else { "off".into() });
+        if !(dcats.is_empty() || dcats == "off" || dcats == "0") {
+            let tag = if ds.is_some() { "aw" } else { "ls" };
+            let dpath = cache_dir(model).join(format!("dense4_{}_{tag}_v1.bin", dcats.replace(',', "+")));
+            if !dpath.exists() {
+                eprintln!("[building 4-bit dense weights ({dcats}, {}) -> {} (one time)]", if ds.is_some() { "activation-weighted" } else { "unweighted" }, dpath.display());
+                let tmp = dpath.with_extension("tmp");
+                let mut w = SideWriter { f: std::fs::File::create(&tmp).expect("create sidecar"), off: 0, idx: vec![] };
+                requant_dense_moe(st, &dcats, Some(&mut w), ds.as_ref());
+                w.finish();
+                std::fs::rename(&tmp, &dpath).expect("rename sidecar");
+            }
+            match load_sidecar(st, dev, &dpath) { Ok(n) => eprintln!("[4-bit dense: {n} tensors from {}]", dpath.display()), Err(e) => eprintln!("[4-bit dense: could not load {}: {e}]", dpath.display()) }
+            if !st.w_over.is_empty() { if let Err(e) = st.rebuild_regions(dev) { eprintln!("[region buffers failed: {e}]"); } }
+        }
+        return;
+    }
     // --no-calib: the checkpoint's own weights; no sidecar is built, loaded or reused
     if std::env::var("BOZEN_NO_CALIB").is_ok() {
         for v in ["BOZEN_EXP4", "BOZEN_DENSE4"] { unsafe { std::env::set_var(v, "off") }; }
@@ -3161,6 +3196,11 @@ fn calibrate(model: &Path, n_tok: usize, out: &Path, dirs: &[String]) -> Result<
 /// `bozenai calib`: re-run the activation calibration (normally done automatically on the first start of chat / serve / benchmark).
 fn calib(a: &[String]) -> Result<(), String> {
     let model = config::resolve_model(a)?;
+    if matches!(config::arch(&model), Some((config::Arch::Qwen4Moe, _))) {
+        let n_tok: usize = arg_val(a, "--tokens").and_then(|v| v.parse().ok()).unwrap_or(65536);
+        let out = arg_val(a, "--out").map(PathBuf::from).unwrap_or_else(|| cache_dir(&model).join("calib_diag.bin")).with_file_name("calib_dense.bin");
+        return arch::qwen4_moe::dev::calibrate_dense(&model, n_tok, &out);
+    }
     let n_tok: usize = arg_val(a, "--tokens").and_then(|v| v.parse().ok()).unwrap_or(65536);
     let out = arg_val(a, "--out").map(PathBuf::from).unwrap_or_else(|| cache_dir(&model).join("calib_diag.bin"));
     let home = std::env::var("HOME").unwrap_or_default();
@@ -3377,17 +3417,18 @@ fn vit_test(a: &[String]) -> Result<(), String> {
 }
 
 fn ensure_calibration(model: &Path) -> Result<(), String> {
-    if std::env::var("BOZEN_NO_CALIB").is_ok() || !matches!(config::arch(model), Some((config::Arch::Qwen, _))) { return Ok(()); }
+    let moe4 = matches!(config::arch(model), Some((config::Arch::Qwen4Moe, _)));
+    if std::env::var("BOZEN_NO_CALIB").is_ok() || !(moe4 || matches!(config::arch(model), Some((config::Arch::Qwen, _)))) { return Ok(()); }
     let stats = std::env::var("BOZEN_CALIB").map(PathBuf::from).unwrap_or_else(|_| cache_dir(model).join("calib_diag.bin"));
     let dense = stats.with_file_name("calib_dense.bin");
-    if stats_complete(&stats, &dense) { return Ok(()); }
+    if if moe4 { arch::qwen4_moe::dev::stats_complete(&dense) } else { stats_complete(&stats, &dense) } { return Ok(()); }
     eprintln!("[calibrating {}: activation statistics for the 4-bit weights (one time, a few minutes; --no-calib skips it)]",
               model.file_name().unwrap_or_default().to_string_lossy());
     let exe = std::env::current_exe().map_err(|e| format!("calibration: {e}"))?;
     let status = std::process::Command::new(exe).arg("calib").arg("--model").arg(model).arg("--out").arg(&stats).status()
         .map_err(|e| format!("could not run calibration: {e}"))?;
     if !status.success() { return Err(format!("calibration failed ({status}); fix the error above, or start with --no-calib")); }
-    if !stats_complete(&stats, &dense) { return Err(format!("calibration wrote no usable statistics to {}", stats.display())); }
+    if !(if moe4 { arch::qwen4_moe::dev::stats_complete(&dense) } else { stats_complete(&stats, &dense) }) { return Err(format!("calibration wrote no usable statistics to {}", stats.display())); }
     eprintln!("[calibrated: {}]", stats.display());
     Ok(())
 }

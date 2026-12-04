@@ -12,6 +12,8 @@ use metal_rt::{Buffer, Device};
 pub const LAYERS: usize = 40;
 pub const VOCAB: usize = 248320;
 pub const PLE_LAYER: usize = 1;
+/// Dispatches per profiled stage (diagnostics for `q4m-profile`).
+pub static STAGE_DISP: std::sync::Mutex<std::collections::BTreeMap<String, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 /// Prefill chunks of at least this many tokens gather their PLE rows on the GPU.
 /// Prefill chunk (tokens per pass): 8192 measured +8% prefill over 4096 on this model (weights are read once per chunk); BOZEN_CHUNK overrides.
 pub fn prefill_chunk() -> usize { std::env::var("BOZEN_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(8192) }
@@ -314,7 +316,7 @@ impl<'a> Model<'a> {
         if let Some(c) = gp { let p = k.begin()?; self.gpu_ple(k, &p, t, sc, c)?; p.finish()?; }
         let mut acc: BTreeMap<String, f64> = BTreeMap::new();
         macro_rules! stage { ($label:expr, |$p:ident| $body:expr) => {{
-            let $p = k.begin()?; $body; let dt = $p.finish_timed()?; *acc.entry($label.to_string()).or_default() += dt;
+            let c0 = kernels::DISPATCHES.load(std::sync::atomic::Ordering::Relaxed); let $p = k.begin()?; $body; let dt = $p.finish_timed()?; *acc.entry($label.to_string()).or_default() += dt; *STAGE_DISP.lock().unwrap().entry($label.to_string()).or_default() += kernels::DISPATCHES.load(std::sync::atomic::Ordering::Relaxed) - c0;
         }}; }
         { let p = k.begin()?; k.embed_tile(&p, t, H, HC, &self.embed, Self::v(&sc.ids), Self::v(&sc.hidden))?; *acc.entry("embed".into()).or_default() += p.finish_timed()?; }
         let (hid, mixed, injw, branch) = (Self::v(&sc.hidden), Self::v(&sc.mixed), Self::v(&sc.injw), Self::v(&sc.branch));

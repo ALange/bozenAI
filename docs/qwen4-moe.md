@@ -42,19 +42,31 @@ checkpoint's own `layer_multipliers` / `ngram_heads_vocab_sizes` at load.
 See `bench/results/` (`bench/bench_omlx_isolated.sh Qwen4-35B-A3B-oQ4e-mtp`, `OMLX_NO_VIEW=1` for oMLX >= 0.8.5; 0.8.4 only knows the
 architecture as `qwen4_exp`, the script serves a renamed view of the config for it).
 
-Prefill tok/s (code corpus; prose within 1%) / decode tok/s, bozenai vs oMLX 0.8.5 (MTP + A8 on), `bench/results/2026-12-04_0654-*`:
+Prefill tok/s (code corpus; prose within 1%) / decode tok/s, bozenai (4-bit dense weights, see below) vs oMLX 0.8.5 (MTP + A8 on),
+`bench/results/2026-12-04_0654-*`:
 
 | context | prefill bozenai | prefill oMLX | decode code bozenai | decode code oMLX |
 |---|---|---|---|---|
-| 1k | 7437 | 1508 (cold; 5971 prose) | 218 | 228 |
-| 4k | 9549 | 10222 | 210 | 199 |
-| 16k | 10008 | 11005 | 211 | 198 |
-| 64k | 10050 | 10944 | 205 | 179 |
-| 128k | 9833 | 10430 | 211 | 140 |
+| 1k | 7741 | 1508 (cold; 5971 prose) | 234 | 228 |
+| 4k | 9861 | 10222 | 226 | 199 |
+| 16k | 10399 | 11005 | 220 | 198 |
+| 64k | 10412 | 10944 | 229 | 179 |
+| 128k | 10163 | 10430 | 212 | 140 |
 
-Generation (6 code + 4 prose prompts, TTFT ~70 ms vs 95 ms): code 247 vs 250 tok/s, prose 210 vs 222 tok/s.
-Status: ahead at 1k prefill and from 16k on in decode, behind by 6-9% in prefill from 4k and by 5% in prose decode.
+Generation (6 code + 4 prose prompts, TTFT ~66 ms vs 95 ms): code 261 vs 250 tok/s, prose 228 vs 222 tok/s.
+Concurrent clients (aggregate tok/s, 1 / 2 / 4 / 8): bozenai 227 / 292 / 415 / 518, oMLX 223 / 268 / 385 / 525.
+Status: ahead in decode at every context and up to 4 clients, prefill 3-5% behind from 4k, within 1.5% at 8 clients.
 Older oMLX 0.8.4 numbers (Qwen4-Exp loader; first without MTP) are in the sibling result directories.
+
+## 4-bit dense weights
+
+Decode at 8-bit dense weights is bound by weight bytes (about 2.2 GB per token against 0.5 GB of expert reads), so the GDN, shared-expert
+and hyper-connection down / injection tensors are re-quantized to 4 bits (activation-weighted least squares, `calib_dense.bin` from
+`bozenai calib`, run automatically on first use: ~30 s; sidecar `dense4_gdn+shared+hcdown+hcinj_aw_v1.bin`, ~20 s once).
+`BOZEN_DENSE4=off` (or `--no-calib`) keeps the checkpoint's 8-bit weights; `BOZEN_DENSE4=gdn,shared,hcdown,hcinj,attn,hcup` selects tensors.
+Measured on the same MLX reference (teacher-forced, 6144 tokens): Python source NLL 0.3745 (8-bit) -> 0.3689, top-1 vs MLX 98.2% -> 96.9%;
+documentation text NLL 1.1200 -> 1.1343 (+1.3%), top-1 93.4% -> 90.4%. `hcup` (the K=256 up projection) costs +0.03 NLL and `attn` +0.007,
+so both stay 8-bit. Decode +9% (code 241 -> 262, prose 207 -> 225), prefill +4%.
 
 ## Notes
 
@@ -69,4 +81,3 @@ Older oMLX 0.8.4 numbers (Qwen4-Exp loader; first without MTP) are in the siblin
   223 / 268 / 385 / 525 — ahead at 2 clients, within 2% at 4, 6.5% behind at 8. The batched HC blocks use the GEMM path from 9 rows
   on (the fused matvec path, tuned for Flash Next up to 32 rows, was 15% slower per 24-row round here); batched dense GEMMs stay off
   (2x slower at these row counts). At 8 clients a 24-row round takes 29 ms: MoE ~14, GDN 5.6, HC ~4, MTP 2, attention 1.9.
-* Not done: 4-bit dense sidecars / calibration (Flash Next has them; this model runs its 8-bit dense weights).

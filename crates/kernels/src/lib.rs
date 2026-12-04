@@ -49,6 +49,9 @@ impl Pending {
 /// Weights to stream into cache during the latency-bound levels of a decode layer (consumption order).
 pub struct PrefetchPlan { pso: Pipeline, sink: Buffer, segs: std::collections::VecDeque<(Buffer, usize, usize)>, chunk: usize }
 
+/// Number of compute dispatches encoded so far (diagnostics: dispatches per decode step).
+pub static DISPATCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub struct Pass {
     prefetch: std::cell::RefCell<Option<PrefetchPlan>>,
     cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
@@ -83,7 +86,7 @@ impl Pass {
         if take >= len { plan.segs.pop_front(); } else { plan.segs[0] = (buf, off + take, len - take); }
     }
     /// Called by every launcher before its dispatch.
-    fn pre(&self) { if self.auto_barrier.get() { self.hw_barrier(); } }
+    fn pre(&self) { DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); if self.auto_barrier.get() { self.hw_barrier(); } }
     /// Switch between implicit per-dispatch barriers (safe default) and explicit `barrier()` placement (concurrent kernels).
     pub fn set_auto_barrier(&self, on: bool) { if !on { self.hw_barrier(); } self.auto_barrier.set(on); }
     /// Like `set_auto_barrier(false)` for a named region, but `BOZEN_SERIAL=<name>[,<name>..]` (or `all`) keeps it serial (debug bisecting).
