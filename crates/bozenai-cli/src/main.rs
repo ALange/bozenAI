@@ -3059,7 +3059,7 @@ fn chat(a: &[String]) -> Result<(), String> {
     let mut image_text = Some(itext.repeat(images.len())).filter(|t| !t.is_empty());
     if interactive { eprintln!("[warming up ...]"); }
     engine.warmup(&tk, ctx, thinking, effort, false)?;
-    engine.enable_prefix();
+    engine.enable_prefix(None);
     if interactive { eprintln!("ready. Type a message; /reset clears the conversation, /quit exits."); }
     let stdin = std::io::stdin();
     loop {
@@ -4595,15 +4595,23 @@ fn help_for(cmd: &str) -> Option<&'static str> {
   With a prompt: prints the answer to stdout (timing to stderr) and exits. Config section: [chat].
   The first start calibrates the model once (a few minutes); --no-calib skips that and the 4-bit sidecars.",
         "serve" => "bozenai serve [--model M] [--host 127.0.0.1] [--port 8080] [--ctx 524288] [--max-tokens 1024] [--think|--no-think]
-              [--temp T] [--top-p P] [--top-k K] [--concurrency N] [--no-calib]
-  --concurrency N (2..8, Qwen3.8-Flash-Next and Qwen3.8-27B): decode up to N requests together on the batched kernel set; --ctx is then
-  the context of each slot (default 65536; memory grows with N x ctx).
+              [--temp T] [--top-p P] [--top-k K] [--concurrency N] [--memory-gb N] [--api-key K] [--no-autoload] [--idle-unload MIN] [--no-calib]
+  Serves EVERY installed model (see `bozenai models`) from one endpoint: requests are routed by the `model` field, models load on their
+  first request (or from the dashboard / POST /admin/api/models/NAME/load), unload on demand (POST .../unload) or are evicted least recently
+  used to stay inside --memory-gb (default: Metal's recommended working set). --model M loads M at start and answers requests that name no
+  installed model. Per-model settings (context, sequence slots, prefix cache, sampling defaults, thinking, pinned, autoload) are edited in
+  the dashboard's Models tab (PUT /admin/api/models/NAME/settings) and kept in models.json next to the config file; the flags above are the
+  defaults. Context, slots and prefix cache apply at the next load, the rest immediately. Only one model per architecture family
+  (Flash Next, Qwen4-35B-A3B, Qwen3.8-27B) can be loaded at a time. --api-key K protects /v1/* and /admin/* (Authorization: Bearer K).
+  --idle-unload MIN unloads unpinned models that were idle that long. Chat and embedding models can be loaded side by side.
+  --concurrency N (2..8): decode up to N requests together on the batched kernel set; --ctx is then the context of each slot
+  (default 65536; memory grows with N x ctx).
   While a long prompt is prefilled, the other running requests keep decoding between prefill slices: BOZEN_ADMIT_SLICE_MS (default 500)
   is the target length of a slice (adaptive), BOZEN_ADMIT_ROWS fixes the slice size, BOZEN_ADMIT_DECODE_MS (default 20) the decode time between slices.
   OpenAI-compatible server. Per-request fields override the defaults: temperature, top_p, top_k, seed, max_tokens,
   stream, chat_template_kwargs.enable_thinking. Config section: [serve].
-  Live dashboard at http://HOST:PORT/ (JSON at /metrics, SSE at /metrics/stream). Requests queue while one runs.
-  An embedding model (EmbeddingGemma 2) is served on POST /v1/embeddings instead (text, image, audio, video frames; see docs/embedding-gemma2.md).",
+  Live dashboard at http://HOST:PORT/ (JSON at /metrics, SSE at /metrics/stream). Requests queue per model.
+  Embedding models (EmbeddingGemma 2) answer POST /v1/embeddings (text, image, audio, video frames; see docs/embedding-gemma2.md).",
         "benchmark" | "bench" => "bozenai benchmark [--model M] [--reps 2] [--max-tokens 400] [--ctx 1024,16384,65536] [--gen 300] [--temp T] [--top-p P] [--top-k K] [--no-calib]
 bozenai benchmark --url http://HOST:PORT [--model NAME] [--api-key KEY]   (same workload against another server)
 bozenai benchmark --url http://HOST:PORT --clients 1,2,4,8 [--per-client 4] [--client-ctx N]   (concurrent clients)

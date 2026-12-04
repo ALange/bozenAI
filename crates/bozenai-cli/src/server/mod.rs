@@ -10,12 +10,15 @@
 
 pub mod embed;
 pub mod metrics;
+pub mod registry;
 
 use crate::{config, engine, reasoning, tokenizer};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::{mpsc, Arc};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, RwLock};
+use registry::{Handle, Kind, Registry};
+use std::time::{Duration, Instant};
 
 const DASHBOARD: &str = include_str!("dashboard.html");
 /// Request bodies above this are refused (base64 images in later versions are capped separately).
@@ -43,25 +46,23 @@ pub enum Event {
     Error(&'static str, String),
 }
 
-struct Shared {
+/// The settings of a running chat engine that apply to the next request without a reload (updated from the dashboard / admin API).
+#[derive(Clone)]
+pub struct LiveSettings { pub def_max_tokens: usize, pub def_temp: f32, pub def_top_p: f32, pub def_top_k: u32, pub thinking: bool, pub format: reasoning::Format }
+
+/// One loaded chat model as the HTTP handlers see it.
+pub struct Shared {
     tx: mpsc::Sender<Job>,
     tk: Arc<tokenizer::Tokenizer>,
     mname: String,
-    def_max_tokens: usize,
-    def_temp: f32,
-    def_top_p: f32,
-    def_top_k: u32,
-    thinking: bool,
-    format: reasoning::Format,
+    live: Arc<RwLock<LiveSettings>>,
     /// image preprocessing of this model (None: text-only model)
     vcfg: Option<crate::vision::VisionCfg>,
-    /// the chat template renders tool declarations / calls / results (Inkling 2)
+    /// the chat template renders tool declarations / calls / results
     tool_fmt: Option<crate::chat::ToolFmt>,
 }
 
 pub fn serve(a: &[String]) -> Result<(), String> {
-    let model = config::resolve_model(a)?;
-    if matches!(config::arch(&model), Some((config::Arch::EmbeddingGemma2, _))) { return embed::serve(a, &model); }
     let port: u16 = config::opt_parse(a, "--port", "serve", "port", 8080)?;
     let host: String = config::opt(a, "--host", "serve", "host").unwrap_or("127.0.0.1".into());
     let conc: usize = config::opt_parse(a, "--concurrency", "serve", "concurrency", 1)?;
@@ -69,55 +70,54 @@ pub fn serve(a: &[String]) -> Result<(), String> {
     let ctx: usize = if conc > 1 { config::opt_parse(a, "--ctx", "serve", "slot_ctx", 65536)? } else { config::opt_parse(a, "--ctx", "serve", "ctx", 524288)? };
     let def_max_tokens: usize = config::opt_parse(a, "--max-tokens", "serve", "max_tokens", 1024)?;
     let thinking = config::flag(a, "--think", "--no-think", "serve", "thinking", false);
-    let format = reasoning::Format::parse(&config::opt(a, "--reasoning-format", "serve", "reasoning_format").unwrap_or_else(|| "separate".into()))?;
+    let rfmt = config::opt(a, "--reasoning-format", "serve", "reasoning_format").unwrap_or_else(|| "separate".into());
+    reasoning::Format::parse(&rfmt)?;
     let so = crate::sampling_opts(a, "serve")?;
-    let (def_temp, def_top_p, def_top_k) = (so.0, so.1, so.2 as u32);
-    let dev = metal_rt::Device::new()?;
-    let tk = Arc::new(tokenizer::Tokenizer::load(&model)?);
-    let mname = model.file_name().and_then(|x| x.to_str()).unwrap_or("bozenai").to_string();
-    let mut engine = engine::load(&model, &dev, ctx)?;
-    engine.warmup(&tk, ctx, thinking, tokenizer::Effort::Xhigh, true)?;
-    engine.enable_prefix();
-    if conc > 1 {
-        engine.enable_concurrency(conc, ctx)?;
-        eprintln!("concurrency: {conc} sequence slots of {ctx} tokens each (batched kernel set)");
+    let defaults = registry::Settings { ctx, concurrency: conc, prefix_cache_gb: std::env::var("BOZEN_PREFIX_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(24.0),
+        thinking, temperature: so.0, top_p: so.1, top_k: so.2 as u32, max_tokens: def_max_tokens, reasoning_format: rfmt, pinned: false, autoload: true };
+    let budget: f64 = config::opt_parse(a, "--memory-gb", "serve", "memory_gb", registry::default_budget_gb())?;
+    let api_key = config::opt(a, "--api-key", "serve", "api_key").filter(|k| !k.is_empty());
+    let autoload = config::flag(a, "--autoload", "--no-autoload", "serve", "autoload", true);
+    let idle_min: f64 = config::opt_parse(a, "--idle-unload", "serve", "idle_unload_minutes", 0.0)?;
+    let reg = Registry::new(defaults, budget, api_key.clone(), autoload);
+    // --model (or `model` in the config) is loaded at start and answers requests that name no installed model
+    let given = a.iter().any(|x| x == "--model") || config::get().values.contains_key("model");
+    let preload = match config::resolve_model(a) { Ok(p) => Some(p), Err(e) if given => return Err(e), Err(_) => None };
+    if let Some(p) = &preload {
+        if reg.name_of(p).is_none() { reg.add_path(p)?; }
+        let name = reg.name_of(p).ok_or("model not usable")?;
+        reg.set_default(&name);
+        eprintln!("loading {name} ...");
+        reg.load(&name)?;
+        reg.wait_ready(&name)?;   // as before: the server answers only once the model is ready (and a failed load stops it)
     }
     let listener = std::net::TcpListener::bind((host.as_str(), port)).map_err(|e| format!("bind {host}:{port}: {e}"))?;
-    metrics::init(&mname, ctx, conc.max(1));
-    eprintln!("listening on http://{host}:{port}/v1  (model {mname}, ctx {ctx}, thinking {}, defaults: temperature {def_temp}, top_p {def_top_p}, top_k {def_top_k})", if thinking { "on" } else { "off" });
-    eprintln!("dashboard:    http://{host}:{port}/");
-    let (tx, rx) = mpsc::channel::<Job>();
-    let vcfg = engine.image_token().map(|_| crate::vision::VisionCfg::load(&model));
-    if vcfg.is_some() { eprintln!("vision: image inputs accepted (image_url data URIs; the vision tower loads on the first image)"); }
-    let tool_fmt = match config::arch(&model) {
-        Some((config::Arch::Inkling2, _)) => Some(crate::chat::ToolFmt::Inkling),
-        Some((config::Arch::Qwen | config::Arch::Qwen4Moe | config::Arch::Qwen35, _)) => Some(crate::chat::ToolFmt::QwenXml),
-        _ => None,
-    };
-    let shared = Arc::new(Shared { tx, tk: tk.clone(), mname, def_max_tokens, def_temp, def_top_p, def_top_k, thinking, format, vcfg, tool_fmt });
+    metrics::init("(no model loaded)", 0, 1);
+    eprintln!("listening on http://{host}:{port}/v1  ({} installed models, memory budget {budget:.0} GB, autoload {})", reg.models_json()["models"].as_array().map(|m| m.len()).unwrap_or(0), if autoload { "on" } else { "off" });
+    eprintln!("dashboard:    http://{host}:{port}/   (load / unload models and change their settings there)");
+    if api_key.is_some() { eprintln!("API key required for /v1/* and /admin/* (Authorization: Bearer ...)"); }
+    else if host != "127.0.0.1" && host != "localhost" { eprintln!("warning: listening on {host} without --api-key: anyone who can reach this port can load and unload models"); }
+    let r2 = reg.clone();
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let Ok(s) = conn else { continue };
             let _ = s.set_nodelay(true);
-            let sh = shared.clone();
-            std::thread::spawn(move || handle(s, &sh));
+            let r = r2.clone();
+            std::thread::spawn(move || handle(s, &r));
         }
     });
     std::thread::spawn(metrics::sampler);
-    if conc > 1 { return batch_loop(engine.as_mut(), &tk, ctx, rx); }
-    // engine thread: FIFO over the job queue
-    while let Ok(job) = rx.recv() {
-        metrics::dequeued();
-        run_job(engine.as_mut(), &tk, ctx, job);
+    loop {
+        std::thread::sleep(Duration::from_secs(30));
+        if idle_min > 0.0 { reg.sweep_idle(idle_min); }
     }
-    Ok(())
 }
 
 /// A request running in a concurrency slot.
 struct Live { job: Job, slot: usize, prompt: usize, n: usize, started: Instant, first: Option<f64>, prefill: f64, cached: usize }
 
 /// Engine thread with `--concurrency`: admit queued requests into free slots, advance all running sequences together.
-fn batch_loop(engine: &mut dyn engine::Engine, tk: &tokenizer::Tokenizer, ctx: usize, rx: mpsc::Receiver<Job>) -> Result<(), String> {
+fn batch_loop(engine: &mut dyn engine::Engine, tk: &tokenizer::Tokenizer, ctx: usize, rx: mpsc::Receiver<Job>, stop: &AtomicBool, inflight: &AtomicUsize) -> Result<(), String> {
     let mut live: Vec<Live> = Vec::new();
     let finish = |l: Live| {
         let dec = l.first.map(|f| l.started.elapsed().as_secs_f64() - f).unwrap_or(0.0);
@@ -166,7 +166,16 @@ fn batch_loop(engine: &mut dyn engine::Engine, tk: &tokenizer::Tokenizer, ctx: u
     loop {
         // 1. start admitting the next queued request (block only when nothing is running or being admitted)
         if admitting.is_none() && engine.batch_has_free() {
-            let next = if live.is_empty() { match rx.recv() { Ok(j) => Some(j), Err(_) => return Ok(()) } } else { rx.try_recv().ok() };
+            let next = if live.is_empty() {
+                // idle: wait for work, but notice an unload request (stop set, nothing in flight)
+                loop {
+                    match rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(j) => break Some(j),
+                        Err(mpsc::RecvTimeoutError::Timeout) => { if stop.load(Ordering::SeqCst) && inflight.load(Ordering::SeqCst) == 0 { return Ok(()); } }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                    }
+                }
+            } else { rx.try_recv().ok() };
             if let Some(mut job) = next {
                 metrics::dequeued();
                 let refs: Vec<(&str, &str)> = job.msgs.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect();
@@ -306,7 +315,7 @@ pub(crate) fn send(s: &mut TcpStream, text: &str) -> bool { s.write_all(text.as_
 pub(crate) fn err_json(msg: &str) -> String { serde_json::json!({"error": {"message": msg}}).to_string() }
 
 /// Read one HTTP request: (method, path with query, body). Refuses oversized bodies (413) and malformed heads.
-fn read_request(s: &mut TcpStream) -> Option<(String, String, String)> {
+fn read_request(s: &mut TcpStream) -> Option<(String, String, String, Option<String>)> {
     let mut buf: Vec<u8> = Vec::new();
     let mut tmp = [0u8; 65536];
     let hdr_end = loop {
@@ -318,37 +327,89 @@ fn read_request(s: &mut TcpStream) -> Option<(String, String, String)> {
     let head = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
     let mut lines = head.lines();
     let first = lines.next().unwrap_or("").to_string();
+    let auth: Option<String> = head.lines().skip(1).filter_map(|l| { let (n, v) = l.split_once(':')?; if n.eq_ignore_ascii_case("authorization") { Some(v.trim().to_string()) } else { None } }).next();
     let clen: usize = lines.filter_map(|l| { let (n, v) = l.split_once(':')?; if n.eq_ignore_ascii_case("content-length") { v.trim().parse().ok() } else { None } }).next().unwrap_or(0);
     if clen > MAX_BODY { reply(s, "413 Payload Too Large", "application/json", &err_json("request body too large")); return None; }
     while buf.len() < hdr_end + clen { match s.read(&mut tmp) { Ok(0) | Err(_) => break, Ok(n) => buf.extend_from_slice(&tmp[..n]) } }
     let body = String::from_utf8_lossy(&buf[hdr_end..]).to_string();
     let mut parts = first.split_whitespace();
-    Some((parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string(), body))
+    Some((parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string(), body, auth))
 }
 
-fn handle(mut s: TcpStream, sh: &Shared) {
-    let Some((method, path, body)) = read_request(&mut s) else { return };
+fn pct_decode(x: &str) -> String {
+    let b = x.as_bytes(); let mut out = Vec::new(); let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() + 0 && let Ok(v) = u8::from_str_radix(&x[i + 1..i + 3], 16) { out.push(v); i += 3; } else { out.push(b[i]); i += 1; }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn json_ok(s: &mut TcpStream, v: &serde_json::Value) { reply(s, "200 OK", "application/json", &v.to_string()); }
+
+/// The dashboard's data: the aggregate request metrics plus the model registry.
+fn full_snapshot(reg: &Registry) -> serde_json::Value {
+    let mut m = metrics::snapshot();
+    if let Some(o) = m.as_object_mut() { o.insert("registry".into(), reg.models_json()); }
+    m
+}
+
+fn handle(mut s: TcpStream, reg: &Arc<Registry>) {
+    let Some((method, path, body, auth)) = read_request(&mut s) else { return };
     let (method, path) = (method.as_str(), path.as_str());
-    let path_only = path.split('?').next().unwrap_or("");
+    let (path_only, query) = path.split_once('?').unwrap_or((path, ""));
+    let is_page = matches!(path_only, "/" | "/dashboard" | "/dashboard/");
+    if !is_page && path_only != "/health" {
+        if let Some(k) = &reg.api_key {
+            let bearer = auth.as_deref().and_then(|h| h.strip_prefix("Bearer ")).map(|t| t == k).unwrap_or(false);
+            let qkey = query.split('&').filter_map(|p| p.strip_prefix("key=")).any(|v| pct_decode(v) == *k);
+            if !bearer && !qkey { reply(&mut s, "401 Unauthorized", "application/json", &err_json("missing or wrong API key")); return; }
+        }
+    }
     match (method, path_only) {
-        ("GET", "/") | ("GET", "/dashboard") | ("GET", "/dashboard/") => reply(&mut s, "200 OK", "text/html; charset=utf-8", DASHBOARD),
-        ("GET", "/metrics") => reply(&mut s, "200 OK", "application/json", &metrics::snapshot().to_string()),
+        ("GET", _) if is_page => reply(&mut s, "200 OK", "text/html; charset=utf-8", DASHBOARD),
+        ("GET", "/health") => json_ok(&mut s, &serde_json::json!({"status": "ok", "loaded": reg.loaded_names()})),
+        ("GET", "/metrics") => json_ok(&mut s, &full_snapshot(reg)),
         ("GET", "/metrics/stream") => {
             if !send(&mut s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n") { return; }
             loop {
-                if !send(&mut s, &format!("data: {}\n\n", metrics::snapshot())) { return; }
-                std::thread::sleep(std::time::Duration::from_millis(1000));
+                if !send(&mut s, &format!("data: {}\n\n", full_snapshot(reg))) { return; }
+                std::thread::sleep(Duration::from_millis(1000));
             }
         }
-        ("GET", p) if p.starts_with("/v1/models") => reply(&mut s, "200 OK", "application/json",
-            &serde_json::json!({"object": "list", "data": [{"id": sh.mname, "object": "model", "owned_by": "bozenai"}]}).to_string()),
-        ("POST", p) if p.starts_with("/v1/chat/completions") => chat(s, sh, &body),
+        ("GET", p) if p.starts_with("/v1/models") => json_ok(&mut s, &reg.v1_models()),
+        ("POST", p) if p.starts_with("/v1/chat/completions") => {
+            let Ok(req) = serde_json::from_str::<serde_json::Value>(&body) else { reply(&mut s, "400 Bad Request", "application/json", &err_json("invalid JSON")); return };
+            match reg.acquire(req["model"].as_str(), Kind::Chat) {
+                Ok(lease) => match &lease.handle { Handle::Chat(sh) => chat(s, sh, req), _ => reply(&mut s, "400 Bad Request", "application/json", &err_json("not a chat model")) },
+                Err((code, m)) => reply(&mut s, code, "application/json", &err_json(&m)),
+            }
+        }
+        ("POST", "/v1/embeddings") => {
+            let Ok(raw) = serde_json::from_str::<serde_json::Value>(&body) else { reply(&mut s, "400 Bad Request", "application/json", &err_json("invalid JSON")); return };
+            match reg.acquire(raw["model"].as_str(), Kind::Embed) {
+                Ok(lease) => match &lease.handle { Handle::Embed(e) => embed::handle_embeddings(&mut s, e, raw), _ => reply(&mut s, "400 Bad Request", "application/json", &err_json("not an embedding model")) },
+                Err((code, m)) => reply(&mut s, code, "application/json", &err_json(&m)),
+            }
+        }
+        ("GET", "/admin/api/models") => json_ok(&mut s, &reg.models_json()),
+        (m, p) if p.starts_with("/admin/api/models/") => {
+            let rest = &p["/admin/api/models/".len()..];
+            let Some((name, action)) = rest.rsplit_once('/') else { reply(&mut s, "404 Not Found", "application/json", &err_json("not found")); return };
+            let name = pct_decode(name);
+            let res = match (m, action) {
+                ("POST", "load") => reg.load(&name).map(|_| serde_json::json!({"model": name, "state": "loading"})),
+                ("POST", "unload") => reg.unload(&name).map(|_| serde_json::json!({"model": name, "state": "unloading"})),
+                ("PUT", "settings") | ("POST", "settings") => match serde_json::from_str::<serde_json::Value>(&body) { Ok(v) => reg.put_settings(&name, &v), Err(_) => Err("invalid JSON".into()) },
+                _ => { reply(&mut s, "404 Not Found", "application/json", &err_json("not found")); return; }
+            };
+            match res { Ok(v) => json_ok(&mut s, &v), Err(e) => reply(&mut s, "400 Bad Request", "application/json", &err_json(&e)) }
+        }
         _ => reply(&mut s, "404 Not Found", "application/json", &err_json("not found")),
     }
 }
 
-fn chat(mut s: TcpStream, sh: &Shared, body: &str) {
-    let Ok(req) = serde_json::from_str::<serde_json::Value>(body) else { reply(&mut s, "400 Bad Request", "application/json", &err_json("invalid JSON")); return };
+fn chat(mut s: TcpStream, sh: &Shared, req: serde_json::Value) {
+    let lv = sh.live.read().unwrap().clone();
     let mut msgs: Vec<(String, String)> = Vec::new();
     let mut images: Vec<crate::vision::VImage> = Vec::new();
     use crate::chat::{sorted, ToolFmt, CALL, REASON, SEP, TOOLS_ROLE};
@@ -427,14 +488,14 @@ fn chat(mut s: TcpStream, sh: &Shared, body: &str) {
         msgs.push((role, content));
     }
     if msgs.is_empty() { reply(&mut s, "400 Bad Request", "application/json", &err_json("messages required")); return; }
-    let max_tokens = req["max_completion_tokens"].as_u64().or(req["max_tokens"].as_u64()).unwrap_or(sh.def_max_tokens as u64) as usize;
+    let max_tokens = req["max_completion_tokens"].as_u64().or(req["max_tokens"].as_u64()).unwrap_or(lv.def_max_tokens as u64) as usize;
     let stream = req["stream"].as_bool().unwrap_or(false);
-    let temp = req["temperature"].as_f64().unwrap_or(sh.def_temp as f64) as f32;
-    let top_p = req["top_p"].as_f64().unwrap_or(sh.def_top_p as f64) as f32;
-    let top_k = req["top_k"].as_u64().map(|x| x as u32).unwrap_or(sh.def_top_k);
+    let temp = req["temperature"].as_f64().unwrap_or(lv.def_temp as f64) as f32;
+    let top_p = req["top_p"].as_f64().unwrap_or(lv.def_top_p as f64) as f32;
+    let top_k = req["top_k"].as_u64().map(|x| x as u32).unwrap_or(lv.def_top_k);
     let seed = req["seed"].as_u64().map(|x| x as u32).unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(1));
     let sampling = if temp > 0.0 && top_k != 1 { Some((temp, top_p.clamp(0.0, 1.0), if top_k == 0 { 64 } else { top_k.min(64) }, seed)) } else { None };
-    let mut think = req["chat_template_kwargs"]["enable_thinking"].as_bool().or(req["enable_thinking"].as_bool()).unwrap_or(sh.thinking);
+    let mut think = req["chat_template_kwargs"]["enable_thinking"].as_bool().or(req["enable_thinking"].as_bool()).unwrap_or(lv.thinking);
     // reasoning_effort (OpenAI style, or in chat_template_kwargs): none / minimal / low / medium / high / xhigh / max
     let mut effort = tokenizer::Effort::Xhigh;
     if let Some(v) = req["reasoning_effort"].as_str().or(req["chat_template_kwargs"]["reasoning_effort"].as_str()) {
@@ -462,7 +523,7 @@ fn chat(mut s: TcpStream, sh: &Shared, body: &str) {
         alive = send(&mut s, &format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\ndata: {}\n\n", chunk(serde_json::json!({"role": "assistant", "content": ""}), serde_json::Value::Null)));
     }
     let mut utf8 = tokenizer::Utf8Stream::default();
-    let inline = sh.format == reasoning::Format::Inline;
+    let inline = lv.format == reasoning::Format::Inline;
     let mut splitter = reasoning::Splitter::new(open, chan, inline);
     let xml_tools = sh.tool_fmt == Some(crate::chat::ToolFmt::QwenXml) && !req_tools.is_empty();
     if xml_tools { splitter = splitter.with_xml_tools(); }

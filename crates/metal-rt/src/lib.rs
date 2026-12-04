@@ -98,6 +98,8 @@ pub fn contents_ptr(b: &Buffer) -> *mut u8 { b.contents().as_ptr() as *mut u8 }
 pub fn buffer_len(b: &Buffer) -> usize { b.length() }
 
 impl Device {
+    /// What Metal recommends as the GPU working-set limit of this device (bytes).
+    pub fn recommended_working_set_bytes(&self) -> u64 { self.device.recommendedMaxWorkingSetSize() }
     pub fn max_threadgroup_memory(&self) -> usize { self.device.maxThreadgroupMemoryLength() }
     pub fn max_threads_per_threadgroup(&self) -> usize { self.device.maxThreadsPerThreadgroup().width }
 }

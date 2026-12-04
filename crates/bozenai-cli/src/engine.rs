@@ -54,7 +54,8 @@ pub struct AdmitProgress { pub outs: Vec<SlotOut>, pub done: Option<(usize, Opti
 pub trait Engine {
     fn render(&self, msgs: &[(&str, &str)], thinking: bool, effort: tokenizer::Effort) -> String;
     fn generate(&mut self, req: GenReq<'_>, emit: &mut dyn FnMut(u32)) -> Result<GenStats, String>;
-    fn enable_prefix(&self) {}
+    /// Turn the prompt-prefix cache on with a budget of `gb` GB (None: BOZEN_PREFIX_GB, else 24).
+    fn enable_prefix(&self, _gb: Option<f64>) {}
     /// Switch to multi-sequence serving with `n` slots of `cap` tokens each (`serve --concurrency`), on the architecture's
     /// concurrency kernel set. Engines without one refuse.
     fn enable_concurrency(&mut self, _n: usize, _cap: usize) -> Result<(), String> { Err("--concurrency is not supported for this model architecture yet".into()) }
@@ -185,8 +186,8 @@ impl Engine for Qwen35 {
     fn render(&self, msgs: &[(&str, &str)], thinking: bool, effort: tokenizer::Effort) -> String {
         tokenizer::chat_prompt(msgs, thinking, effort)
     }
-    fn enable_prefix(&self) {
-        qwen35::prefix::enable(std::env::var("BOZEN_PREFIX_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(24.0));
+    fn enable_prefix(&self, gb: Option<f64>) {
+        qwen35::prefix::enable(gb.or_else(|| std::env::var("BOZEN_PREFIX_GB").ok().and_then(|v| v.parse().ok())).unwrap_or(24.0));
     }
     fn warmup(&mut self, tk: &tokenizer::Tokenizer, ctx: usize, thinking: bool, effort: tokenizer::Effort, long_prompt: bool) -> Result<(), String> {
         qwen35::prefix::disable();
@@ -364,8 +365,8 @@ impl Engine for Flash {
     fn render(&self, msgs: &[(&str, &str)], thinking: bool, effort: tokenizer::Effort) -> String {
         tokenizer::chat_prompt(msgs, thinking, effort)
     }
-    fn enable_prefix(&self) {
-        prefix::enable(std::env::var("BOZEN_PREFIX_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(24.0));
+    fn enable_prefix(&self, gb: Option<f64>) {
+        prefix::enable(gb.or_else(|| std::env::var("BOZEN_PREFIX_GB").ok().and_then(|v| v.parse().ok())).unwrap_or(24.0));
     }
     fn enable_concurrency(&mut self, n: usize, cap: usize) -> Result<(), String> {
         let FlashMode::Spec(mtp) = &self.mode else { return Err("--concurrency needs the MTP head (speculative decoding)".into()) };
@@ -547,8 +548,8 @@ impl Engine for Flash4 {
     fn render(&self, msgs: &[(&str, &str)], thinking: bool, effort: tokenizer::Effort) -> String {
         arch::qwen4::prompt::chat_prompt(msgs, thinking, effort)
     }
-    fn enable_prefix(&self) {
-        arch::qwen4_moe::prefix::enable(std::env::var("BOZEN_PREFIX_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(24.0));
+    fn enable_prefix(&self, gb: Option<f64>) {
+        arch::qwen4_moe::prefix::enable(gb.or_else(|| std::env::var("BOZEN_PREFIX_GB").ok().and_then(|v| v.parse().ok())).unwrap_or(24.0));
     }
     fn enable_concurrency(&mut self, n: usize, cap: usize) -> Result<(), String> {
         let Flash4Mode::Spec(mtp) = &self.mode else { return Err("--concurrency needs the MTP head (speculative decoding)".into()) };
@@ -730,7 +731,7 @@ impl Engine for Inkling {
         inkling2::chat_prompt(msgs, thinking, effort)
     }
     fn image_token(&self) -> Option<u32> { self.image_token }
-    fn enable_prefix(&self) { self.prefix_on.set(true); }
+    fn enable_prefix(&self, _gb: Option<f64>) { self.prefix_on.set(true); }
     fn enable_concurrency(&mut self, n: usize, cap: usize) -> Result<(), String> {
         let ds = self.ds.as_ref().ok_or("--concurrency needs the DSpark drafter (mtp.safetensors)")?;
         let mut b = inkling2::batch::InkBatch::new(&self.dev, ds, n, cap + 8)?;

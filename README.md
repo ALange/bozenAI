@@ -253,6 +253,17 @@ bozenai serve --port 8000 --ctx 1048576 --think
 bozenai serve --concurrency 8                  # up to 8 requests decoded together (65,536-token context per request)
 ```
 
+**Several models at once.** `serve` exposes every installed model from one endpoint (like oMLX): requests are routed by the
+`model` field, a model loads on its first request, and the **Models** tab of the dashboard loads and unloads models and edits
+their settings (context, sequence slots, prefix cache, default sampling, thinking, pinned, autoload). Models are evicted least
+recently used to stay inside `--memory-gb`; chat and embedding models can be loaded side by side. Details and the admin API:
+[docs/multi-model.md](docs/multi-model.md).
+
+```sh
+bozenai serve --model Qwen4-35B-A3B --memory-gb 120 --api-key secret   # preload one model, others load on demand
+curl -X POST http://127.0.0.1:8080/admin/api/models/Qwen3.8-27B-Uncensored-MLX/load -H 'Authorization: Bearer secret'
+```
+
 Open `http://127.0.0.1:8080/` for the **live dashboard**: decode and prefill tok/s, time to first token, active and
 queued requests, prefix-cache hits, memory and the recent request log, updated every second (JSON at `/metrics`,
 server-sent events at `/metrics/stream`).
@@ -278,7 +289,7 @@ medium / high / xhigh), `tools` with `tool_calls` / `tool` messages in the histo
 as each checkpoint's chat template; responses carry OpenAI `tool_calls` with arguments typed from the tool's parameter
 schema and `finish_reason: "tool_calls"`, also streamed), and images as `image_url` data URIs
 (OpenAI style) or base64 `image` blocks (Anthropic style). Endpoints: `POST /v1/chat/completions`, `GET /v1/models`,
-`GET /` (dashboard), `GET /metrics`, `GET /metrics/stream`.
+`POST /v1/embeddings`, `GET /` (dashboard), `GET /metrics`, `GET /metrics/stream`, `/admin/api/models` (load, unload, settings).
 
 ### Benchmark
 

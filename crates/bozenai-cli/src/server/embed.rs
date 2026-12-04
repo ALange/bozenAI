@@ -3,20 +3,21 @@
 //! (`[{"text", "image", "audio"}]`, media as inline data URIs / base64), plus `dimensions`, `max_length`, `truncation`,
 //! `encoding_format` -- and one extension: video as `{"type": "video", "frames": [image data URIs]}` (content part) or
 //! `"video": {"frames": [...]}` (item). `GET /v1/models`, `GET /health`.
-use super::{err_json, read_request, reply};
-use crate::{arch::egemma2::engine::Embedder, config};
+use super::{err_json, reply};
+use crate::arch::egemma2::engine::Embedder;
 use serde_json::{json, Value};
 use std::net::TcpStream;
-use std::sync::{mpsc, Arc};
+use std::sync::mpsc;
 
 use crate::arch::egemma2::engine::{Item, MAX_TOKENS, MAX_TOKENS_LIMIT};
 
 /// A parsed `/v1/embeddings` request.
 struct Req { items: Vec<Item>, b64: bool, dims: Option<usize>, max_len: usize, truncate: bool }
 
-struct Job { req: Req, reply: mpsc::Sender<Result<(Vec<Vec<f32>>, usize), String>> }
+pub struct EJob { req: Req, reply: mpsc::Sender<Result<(Vec<Vec<f32>>, usize), String>> }
 
-struct Shared { tx: mpsc::Sender<Job>, mname: String }
+/// A loaded embedding model as the HTTP handlers see it.
+pub struct EShared { pub tx: mpsc::Sender<EJob>, pub mname: String }
 
 /// A media reference of a request: an inline `data:` URI (remote URLs and file paths are never fetched).
 fn media_bytes(url: &str, what: &str) -> Result<Vec<u8>, String> {
@@ -116,62 +117,32 @@ fn b64(bytes: &[u8]) -> String {
     out
 }
 
-fn handle(mut s: TcpStream, sh: &Shared) {
-    let Some((method, path, body)) = read_request(&mut s) else { return };
-    let path_only = path.split('?').next().unwrap_or("");
-    match (method.as_str(), path_only) {
-        ("GET", "/health") | ("GET", "/") => reply(&mut s, "200 OK", "application/json", &json!({"status": "ok", "model": sh.mname}).to_string()),
-        ("GET", p) if p.starts_with("/v1/models") => reply(&mut s, "200 OK", "application/json",
-            &json!({"object": "list", "data": [{"id": sh.mname, "object": "model", "owned_by": "bozenai"}]}).to_string()),
-        ("POST", "/v1/embeddings") => {
-            let Ok(raw) = serde_json::from_str::<Value>(&body) else { reply(&mut s, "400 Bad Request", "application/json", &err_json("invalid JSON")); return };
-            let req = match parse_request(&raw) { Ok(r) => r, Err(e) => { reply(&mut s, "400 Bad Request", "application/json", &err_json(&e)); return } };
-            let (as_b64, dims) = (req.b64, req.dims);
-            let (rtx, rrx) = mpsc::channel();
-            if sh.tx.send(Job { req, reply: rtx }).is_err() { reply(&mut s, "500 Internal Server Error", "application/json", &err_json("engine stopped")); return; }
-            match rrx.recv() {
-                Ok(Ok((vecs, tokens))) => {
-                    let data: Vec<Value> = vecs.iter().enumerate().map(|(i, v)| {
-                        let v = match dims { Some(d) => truncate_embedding(v, d), None => v.clone() };
-                        let e = if as_b64 { Value::String(b64(&v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())) } else { json!(v) };
-                        json!({"object": "embedding", "index": i, "embedding": e})
-                    }).collect();
-                    reply(&mut s, "200 OK", "application/json", &json!({"object": "list", "data": data, "model": sh.mname, "usage": {"prompt_tokens": tokens, "total_tokens": tokens}}).to_string());
-                }
-                Ok(Err(e)) => reply(&mut s, "400 Bad Request", "application/json", &err_json(&e)),
-                Err(_) => reply(&mut s, "500 Internal Server Error", "application/json", &err_json("engine stopped")),
-            }
+/// `POST /v1/embeddings` for an already parsed body.
+pub fn handle_embeddings(s: &mut TcpStream, sh: &EShared, raw: Value) {
+    let req = match parse_request(&raw) { Ok(r) => r, Err(e) => { reply(s, "400 Bad Request", "application/json", &err_json(&e)); return } };
+    let (as_b64, dims) = (req.b64, req.dims);
+    let (rtx, rrx) = mpsc::channel();
+    if sh.tx.send(EJob { req, reply: rtx }).is_err() { reply(s, "503 Service Unavailable", "application/json", &err_json("engine stopped")); return; }
+    match rrx.recv() {
+        Ok(Ok((vecs, tokens))) => {
+            let data: Vec<Value> = vecs.iter().enumerate().map(|(i, v)| {
+                let v = match dims { Some(d) => truncate_embedding(v, d), None => v.clone() };
+                let e = if as_b64 { Value::String(b64(&v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())) } else { json!(v) };
+                json!({"object": "embedding", "index": i, "embedding": e})
+            }).collect();
+            reply(s, "200 OK", "application/json", &json!({"object": "list", "data": data, "model": sh.mname, "usage": {"prompt_tokens": tokens, "total_tokens": tokens}}).to_string());
         }
-        _ => reply(&mut s, "404 Not Found", "application/json", &err_json("not found")),
+        Ok(Err(e)) => reply(s, "400 Bad Request", "application/json", &err_json(&e)),
+        Err(_) => reply(s, "500 Internal Server Error", "application/json", &err_json("engine stopped")),
     }
 }
 
-pub fn serve(a: &[String], model: &std::path::Path) -> Result<(), String> {
-    let port: u16 = config::opt_parse(a, "--port", "serve", "port", 8080)?;
-    let host: String = config::opt(a, "--host", "serve", "host").unwrap_or("127.0.0.1".into());
-    let dev = metal_rt::Device::new()?;
-    let mut emb = Embedder::load(model, &dev)?;
-    // warm-up: compile every pipeline and touch the weights, so the first request is a hot one
-    if std::env::var("BOZEN_NO_WARMUP").is_err() { let t0 = std::time::Instant::now(); emb.warmup()?; eprintln!("[warm-up (text, image, audio paths) {:.2?}]", t0.elapsed()); }
-    let listener = std::net::TcpListener::bind((host.as_str(), port)).map_err(|e| format!("bind {host}:{port}: {e}"))?;
-    eprintln!("listening on http://{host}:{port}/v1  (embedding model {}, {} dims)  POST /v1/embeddings", emb.name, emb.out_dim());
-    let (tx, rx) = mpsc::channel::<Job>();
-    let shared = Arc::new(Shared { tx, mname: emb.name.clone() });
-    std::thread::spawn(move || {
-        for conn in listener.incoming() {
-            let Ok(s) = conn else { continue };
-            let _ = s.set_nodelay(true);
-            let sh = shared.clone();
-            std::thread::spawn(move || handle(s, &sh));
-        }
-    });
-    while let Ok(job) = rx.recv() {
-        let t0 = std::time::Instant::now();
-        let r = run_items(&mut emb, &job.req);
-        match &r { Ok((v, n)) => eprintln!("embeddings: {} input(s), {n} tokens, {:.1} ms", v.len(), t0.elapsed().as_secs_f64() * 1e3), Err(e) => eprintln!("embeddings: failed: {e}") }
-        let _ = job.reply.send(r);
-    }
-    Ok(())
+/// Run one queued request on the engine thread.
+pub fn run_job(emb: &mut Embedder, job: EJob) {
+    let t0 = std::time::Instant::now();
+    let r = run_items(emb, &job.req);
+    match &r { Ok((v, n)) => eprintln!("embeddings: {} input(s), {n} tokens, {:.1} ms", v.len(), t0.elapsed().as_secs_f64() * 1e3), Err(e) => eprintln!("embeddings: failed: {e}") }
+    let _ = job.reply.send(r);
 }
 
 /// Embed the items of one request in order: runs of plain texts share packed passes, every item with media is its own pass.
