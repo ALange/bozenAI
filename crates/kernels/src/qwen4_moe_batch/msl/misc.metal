@@ -172,6 +172,62 @@ kernel void ple_decode(device const uint* tok_buf [[buffer(0)]], device const lo
     if (tid == 0) { ctx_out[0] = c1s; ctx_out[1] = toks; }
 }
 
+// ---- GPU PLE gather for a prefill chunk: one threadgroup per token (ids in tok_buf, previous context in c0 / c1) ----
+// tab layout (device const long*): [0..2] multipliers, [3] eos, [4..19] head sizes, [20..35] head offsets, [36..164] shard row offsets (129), [165] code bits, [166] scale groups per row
+// tens: 128 x 3 x {slot, byte offset} (weight, scales, biases); the PLE shard files are bound as buffers 6..15 (slot = which one).
+// ctx: 2 x long (previous 2 tokens), updated in place.
+kernel void ple_prefill(device const uint* tok_buf [[buffer(0)]], device const long* tab [[buffer(1)]],
+                       device const long* tens [[buffer(2)]], constant long& pc0 [[buffer(3)]], device bfloat* emb [[buffer(4)]],
+                       constant long& pc1 [[buffer(5)]],
+                       device const uchar* s0 [[buffer(6)]], device const uchar* s1 [[buffer(7)]], device const uchar* s2 [[buffer(8)]],
+                       device const uchar* s3 [[buffer(9)]], device const uchar* s4 [[buffer(10)]], device const uchar* s5 [[buffer(11)]],
+                       device const uchar* s6 [[buffer(12)]], device const uchar* s7 [[buffer(13)]], device const uchar* s8 [[buffer(14)]],
+                       device const uchar* s9 [[buffer(15)]], uint tid [[thread_index_in_threadgroup]], uint ti [[threadgroup_position_in_grid]]) {
+    threadgroup long rows[16];
+    threadgroup long c0s, c1s, toks;
+    if (tid == 0) {
+        toks = (long)tok_buf[ti];
+        c1s = ti >= 1 ? (long)tok_buf[ti - 1] : pc1;
+        c0s = ti >= 2 ? (long)tok_buf[ti - 2] : (ti == 1 ? pc1 : pc0);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 16) {
+        const long eos = tab[3];
+        const long c0 = c0s, c1 = c1s, tok = toks;
+        const long prev_eos = (c1 == eos) ? 1 : ((c0 == eos) ? 0 : -1);
+        const long pos_in_seg = 2 - (prev_eos + 1);
+        const long sh1 = (pos_in_seg >= 1) ? c1 : eos;
+        const long sh2 = (pos_in_seg >= 2) ? c0 : eos;
+        long mixed = (tid < 8) ? (tok * tab[0]) ^ (sh1 * tab[1]) : ((tok * tab[0]) ^ (sh1 * tab[1])) ^ (sh2 * tab[2]);
+        rows[tid] = (mixed % tab[4 + tid]) + tab[20 + tid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint o = tid; o < 2048; o += 256) {
+        const uint h = o / 128, d = o % 128;
+        const long row = rows[h];
+        uint lo = 0, hi = 128;
+        while (lo < hi) { uint mid = (lo + hi + 1) / 2; if (tab[36 + mid] <= row) lo = mid; else hi = mid - 1; }
+        const ulong local = (ulong)(row - tab[36 + lo]);
+        device const uchar* base[3];
+        for (uint k = 0; k < 3; k++) {
+            const long slot = tens[(lo * 3 + k) * 2], off = tens[(lo * 3 + k) * 2 + 1];
+            device const uchar* b = s0;
+            if (slot == 1) b = s1; else if (slot == 2) b = s2; else if (slot == 3) b = s3; else if (slot == 4) b = s4;
+            else if (slot == 5) b = s5; else if (slot == 6) b = s6; else if (slot == 7) b = s7; else if (slot == 8) b = s8; else if (slot == 9) b = s9;
+            base[k] = b + off;
+        }
+        const uint pb = uint(tab[165]), ng = uint(tab[166]);          // code width (4 or 6 bits), scale groups per row
+        device const uchar* w = base[0] + local * (128 * pb / 8);
+        device const uchar* sc = base[1] + (local * ng + d / (128 / ng)) * 2;
+        device const uchar* bi = base[2] + (local * ng + d / (128 / ng)) * 2;
+        const uint bit = d * pb, byte = bit / 8, sh = bit % 8;
+        const uint v = ((uint(w[byte]) | (uint(w[byte + 1]) << 8)) >> sh) & ((1u << pb) - 1u);
+        const float s = as_type<float>((uint(sc[0]) | (uint(sc[1]) << 8)) << 16);
+        const float b = as_type<float>((uint(bi[0]) | (uint(bi[1]) << 8)) << 16);
+        emb[(ulong)ti * 2048 + o] = bfloat(s * float(v) + b);
+    }
+}
+
 // Cache prefetch: read [n16 x 16B] and discard (pulls the lines into the GPU/system caches for a following kernel).
 kernel void prefetch_read(device const uint4* buf [[buffer(0)]], device uint* sink [[buffer(1)]], constant uint& n16 [[buffer(2)]],
                           uint i [[thread_position_in_grid]], uint ng [[threads_per_grid]]) {

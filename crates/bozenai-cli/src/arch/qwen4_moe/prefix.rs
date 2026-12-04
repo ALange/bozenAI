@@ -107,10 +107,11 @@ pub fn restore(ei: usize, s: &StateSnap, seq: &mut SeqState, mtp_kv: &mut KvCach
     let g = CACHE.lock().unwrap();
     let e = &g.as_ref().unwrap().entries[ei];
     let stored = e.tokens.len();
+    let n_attn = seq.kv.len();
     std::thread::scope(|sc| {
         let mut hs = vec![];
         for (c, l) in seq.kv.iter_mut().zip(&e.kv) { let w = S((c, l)); hs.push(sc.spawn(move || { let (c, l) = w.get(); kv_from_host(c, l, s.b, stored) })); }
-        kv_from_host(mtp_kv, &e.kv[12], s.b, stored);
+        kv_from_host(mtp_kv, &e.kv[n_attn], s.b, stored);   // the MTP layer's cache follows the attention layers'
         for h in hs { h.join().unwrap(); }
     });
     restore_state(seq, s);

@@ -61,5 +61,10 @@ Older oMLX 0.8.4 numbers (Qwen4-Exp loader; first without MTP) are in the siblin
 * Prefill chunk is 8192 for this model (+8% over 4096); `prefill_chunk = "auto"` in the config.
 * Prefill PLE rows are gathered on the GPU (`ple_prefill`), decode and verify rows as before.
 * Adaptive speculation depth has a third state (1 draft) for text where the second draft is rarely accepted.
-* Not done: 4-bit dense sidecars / calibration (Flash Next has them; this model runs its 8-bit dense weights), vision and
-  `--concurrency` are untested on this checkpoint.
+* Images: the Qwen3-VL-style tower and the M-RoPE kernel set are carried over (hidden 2048 output). Token counts equal oMLX 0.8.5's on
+  four prompts (336 / 736 / 740 / 2946) and the descriptions agree (same objects and colours, wording differs in places).
+* `--concurrency N` (up to 8): batched kernel set `qwen4_moe_b`. Greedy outputs from concurrent slots are coherent and mostly equal to the
+  single-request ones (4/8 identical on short prompts, 3/4 on 3k-token prompts; the rest flip at near-ties because batch composition
+  changes rounding). Aggregate throughput with 1 / 2 / 4 / 8 clients: 206 / 276 / 359 / 430 tok/s vs oMLX 0.8.5 (max_concurrent 8)
+  223 / 268 / 385 / 525 — bozenai is ahead at 2 clients, behind at 4 (-7%) and 8 (-18%).
+* Not done: 4-bit dense sidecars / calibration (Flash Next has them; this model runs its 8-bit dense weights).
