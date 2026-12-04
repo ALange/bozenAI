@@ -43,7 +43,7 @@ See `bench/results/` (`bench/bench_omlx_isolated.sh Qwen4-35B-A3B-oQ4e-mtp`, `OM
 architecture as `qwen4_exp`, the script serves a renamed view of the config for it).
 
 Prefill tok/s (code corpus; prose within 1%) / decode tok/s, bozenai (4-bit dense weights, see below) vs oMLX 0.8.5 (MTP + A8 on),
-`bench/results/2026-12-04_0654-*`:
+[bench/results/2026-12-04-qwen4-35b-a3b.md](../bench/results/2026-12-04-qwen4-35b-a3b.md):
 
 | context | prefill bozenai | prefill oMLX | decode code bozenai | decode code oMLX |
 |---|---|---|---|---|
