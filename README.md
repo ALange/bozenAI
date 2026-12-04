@@ -59,6 +59,24 @@ private port with nothing else using it. The shaded columns are the contexts whe
 BozenAI's decode speed barely drops with context (175 tok/s at 1k, 170 at 256k). It also serves contexts beyond
 oMLX's 262,144-token limit: 512k by default, tested to 1,048,576 tokens.
 
+### Qwen4-35B-A3B (MoE, oQ4e + MTP): faster decode and first token, prefill within 5%
+
+Against oMLX 0.8.5 on the same `oQ4e-mtp` checkpoint (oMLX with MTP and A8 prefill enabled, private instance). BozenAI ran its
+default mixed 4/6-bit dense weights (see [docs/qwen4-moe.md](docs/qwen4-moe.md)); full numbers in `bench/results/2026-12-04_0654-*`.
+
+| | oMLX | **BozenAI** | |
+|---|---|---|---|
+| generation, code | 250 tok/s | **256-260 tok/s** | +2 to +4% |
+| generation, prose | 222 tok/s | **222-224 tok/s** | level |
+| time to first token | 95 ms | **67 ms** | -30% |
+| prefill 1k / 4k / 16k / 64k (code) | 1,508 (cold) / 10,222 / 11,005 / 10,944 | **7,700 / 9,400-10,400 / 10,400-10,700 / 10,400** | 1k: +25% (oMLX warm 5,971); 4k-64k: -5% to +2% |
+| decode at 16k / 64k / 128k (code) | 198 / 179 / 140 | **219 / 222 / 212** | +11% / +24% / +51% |
+| aggregate, 1 / 2 / 4 / 8 clients | 223 / 268 / 385 / 525 | **227 / 292 / 415 / 518** | ahead to 4 clients, -1% at 8 |
+
+Quality: teacher-forced NLL against the MLX reference is at or below it on all three test texts (documentation 1.1246 vs 1.1275,
+Python 0.3688 vs 0.3709, prose 1.0940 vs 1.0852 for MLX but 1.0919 for BozenAI's own 8-bit run). The mixed 4/6-bit dense weights are
+chosen per tensor class from measured sensitivity; the default costs about +0.5% NLL against the exact mode (`BOZEN_EXACT=1`).
+
 ### Qwen3.8-27B (dense, 4-bit + MTP)
 
 ![BozenAI vs oMLX on Qwen3.8-27B](docs/bench-qwen38-27b.png)
@@ -123,7 +141,7 @@ Raw outputs, methodology and the chart generator are in [`bench/results/`](bench
 | **Qwen3.8-Flash-Next** | `qwen4_exp` (a `qwen4_moe` checkpoint with this geometry is the same model renamed): 48-layer hybrid MoE (gated-delta-net + sparse attention, 512 experts, hyper-connections, MTP) | MLX affine 6-bit (`oQ6e-mtp`) or GGUF; auto-derived 4-bit sidecars | **up to 1M** (native 256k) | Main target, fastest; images; `--concurrency` |
 | **Qwen3.8-27B** | `qwen3_5`: dense, 48 gated-delta-net + 16 full-attention layers, MTP | MLX affine 4-bit (g64) or GGUF | 256k | Supported; images; `--concurrency` |
 | **Inkling-2-Mini** | `inkling2_loop`: 24-layer looped MoE (layers 6-17 run 3 times), 128 experts top-8, relative-band attention, nvfp4/mxfp8 experts, DSpark drafter | MLX oQ8 (8-bit affine trunk, native nvfp4/mxfp8 experts) | 1M | Supported; images; `--concurrency` ([docs/inkling2.md](docs/inkling2.md)) |
-| **Qwen4-35B-A3B** | `qwen4_moe`: 40-layer hybrid MoE of the Flash Next design at its own dimensions (hidden 2048, 256 experts / top-8, 4-bit n-gram PLE tables, MTP), own kernel set | MLX affine (`oQ4e-mtp`, `oQ6e-mtp`); the bf16 original is not loaded | 256k+ (1M configured) | MTP speculation, prefix cache, images and `--concurrency` (up to 8); verified against MLX (NLL within 0.5%, greedy tokens identical on short prompts) ([docs/qwen4-moe.md](docs/qwen4-moe.md)) |
+| **Qwen4-35B-A3B** | `qwen4_moe`: 40-layer hybrid MoE of the Flash Next design at its own dimensions (hidden 2048, 256 experts / top-8, 4-bit n-gram PLE tables, MTP), own kernel set | MLX affine (`oQ4e-mtp`; `oQ6e-mtp` also loads); calibrated mixed 4/6-bit dense weights built on first start; the bf16 original and the plain MLX 8-bit conversions are not loaded | 256k+ (1M configured) | MTP speculation, prefix cache, images and `--concurrency` (up to 8); NLL at or below the MLX reference on three test texts; `BOZEN_EXACT=1` runs the checkpoint weights ([docs/qwen4-moe.md](docs/qwen4-moe.md)) |
 | **Qwen4 (dense)** | `qwen4`: gated-delta-net + QSA-indexed attention, 4-stream hyper-connections, dense SwiGLU MLP (transformers PR #51678) | MLX affine | 256k+ | Supported for the Flash-Next block geometry, text only, own chat template (reasoning effort, `tool` role) and `tokenizer-compat/` fallback, no `--concurrency` / MTP yet; verified against transformers on random-weight models, not on real weights ([docs/qwen4.md](docs/qwen4.md)) |
 | **EmbeddingGemma 2** | `embedding_gemma2`: multimodal embedding model (text, image, video, audio -> one 768-dim vector): 24-layer bidirectional Gemma encoder with per-layer inputs, Gemma 4 vision tower, conformer audio tower | MLX affine 8-bit text tower, bf16 towers | 8192 tokens per input (up to 32768 with `max_length`) | `bozenai embed` and `POST /v1/embeddings` with oMLX's request shapes; verified against mlx-vlm / oMLX ([docs/embedding-gemma2.md](docs/embedding-gemma2.md)) |
 
@@ -185,9 +203,11 @@ bozenai models                                                  # lists .gguf fi
 - **Memory:**
   - **Qwen3.8-Flash-Next:** ~131 GB wired for weights plus ~25 KB of KV cache per token (about 160 GB for the
     default 512k context).
+  - **Qwen4-35B-A3B:** ~37 GB wired for weights plus the KV cache (roughly 25 KB per token for the ten attention layers).
   - **Qwen3.8-27B:** ~17 GB of weights plus ~14 GB of tile-repacked verify weights, plus 64 KB of KV cache per
     token (about 50 GB at 256k).
 - **Disk** (Flash Next only): about 70 GB for the optimized 4-bit weight sidecars, built once in `~/.cache/bozenai`.
+  Qwen4-35B-A3B: about 35 GB of weights (`oQ4e`) plus ~1 GB of calibrated dense-weight sidecars, built on the first start (~1 minute).
 
 ## Quick start
 
@@ -344,7 +364,8 @@ Details: [`bench/results/2026-11-28-long-reasoning.md`](bench/results/2026-11-28
 
 ## Limitations
 
-- Three model families so far: Qwen3.8-Flash-Next, Qwen3.8-27B and Inkling-2-Mini.
+- Five chat model families so far: Qwen3.8-Flash-Next, Qwen3.8-27B, Qwen4-35B-A3B, Qwen4 (dense, text only) and Inkling-2-Mini, plus the EmbeddingGemma 2 embedding model.
+- Qwen4-35B-A3B: prefill is 3-5% behind oMLX 0.8.5 from 16k tokens on, and only the MLX `oQ` conversions load (not the plain MLX 8-bit ones).
 - Tested on one machine (M5 Ultra, 256 GB).
 
 ## License
