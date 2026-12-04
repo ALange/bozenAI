@@ -22,8 +22,8 @@ const KC: usize = 64;
 
 fn v(b: &Buffer) -> View<'_> { View::new(b) }
 /// Dev ablation: `BATCH_SKIP=moe,hc,gdn,attn,lm,mtp,rollback` drops stages from batched rounds (garbage output, timing only).
-/// Batched rows up to this use the fused HC matvec kernels; above it the GEMM path (measured slower at <= 32 rows: default 32).
-fn hc_fused_max() -> usize { static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *V.get_or_init(|| std::env::var("BATCH_HC_FUSED_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(32)) }
+/// Batched rows up to this use the fused HC matvec kernels; above it the GEMM path (measured slower from 12 rows on for Qwen4-35B-A3B: default 8).
+fn hc_fused_max() -> usize { static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *V.get_or_init(|| std::env::var("BATCH_HC_FUSED_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(8)) }
 fn skip(stage: &str) -> bool {
     static S: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     S.get_or_init(|| std::env::var("BATCH_SKIP").unwrap_or_default()).split(',').any(|x| x == stage)

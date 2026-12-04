@@ -65,6 +65,8 @@ Older oMLX 0.8.4 numbers (Qwen4-Exp loader; first without MTP) are in the siblin
   four prompts (336 / 736 / 740 / 2946) and the descriptions agree (same objects and colours, wording differs in places).
 * `--concurrency N` (up to 8): batched kernel set `qwen4_moe_b`. Greedy outputs from concurrent slots are coherent and mostly equal to the
   single-request ones (4/8 identical on short prompts, 3/4 on 3k-token prompts; the rest flip at near-ties because batch composition
-  changes rounding). Aggregate throughput with 1 / 2 / 4 / 8 clients: 206 / 276 / 359 / 430 tok/s vs oMLX 0.8.5 (max_concurrent 8)
-  223 / 268 / 385 / 525 — bozenai is ahead at 2 clients, behind at 4 (-7%) and 8 (-18%).
+  changes rounding). Aggregate throughput with 1 / 2 / 4 / 8 clients: 203 / 271 / 377 / 491 tok/s vs oMLX 0.8.5 (max_concurrent 8)
+  223 / 268 / 385 / 525 — ahead at 2 clients, within 2% at 4, 6.5% behind at 8. The batched HC blocks use the GEMM path from 9 rows
+  on (the fused matvec path, tuned for Flash Next up to 32 rows, was 15% slower per 24-row round here); batched dense GEMMs stay off
+  (2x slower at these row counts). At 8 clients a 24-row round takes 29 ms: MoE ~14, GDN 5.6, HC ~4, MTP 2, attention 1.9.
 * Not done: 4-bit dense sidecars / calibration (Flash Next has them; this model runs its 8-bit dense weights).
