@@ -84,6 +84,17 @@ Decode +8% over 8-bit (code 260, prose 222 tok/s), prefill +4%. All-4-bit is sli
 `BOZEN_DENSE4=off BOZEN_DENSE6=off` (or `--no-calib`) keeps the checkpoint's weights. `BOZEN_REQD` / `BOZEN_REQD6` simulate a set in the 8-bit
 container for quality tests, `BOZEN_D4_LAYERS=lo-hi` restricts the layers (no layer range was clearly more sensitive).
 
+## Quality / speed modes
+
+| mode | NLL on unseen prose (MLX 1.0852) | prefill 4k / 16k | decode code / prose |
+|---|---|---|---|
+| default (INT8-activation MoE prefill, mixed 4/6-bit dense) | 1.0940 | 10.0k / 10.4k tok/s | 260 / 222 |
+| all dense 4-bit | 1.0961 | | 261 / 228 |
+| 8-bit dense, A8 prefill (`BOZEN_DENSE4=off BOZEN_DENSE6=off`) | 1.0919 | 10.0k / 10.4k | 247 / 210 |
+| `BOZEN_EXACT=1` (8-bit dense, bf16 MoE prefill) | 1.0890 | 8.0k / 8.1k | 247 / 210 |
+
+The default costs +0.005 NLL (0.5%) against the exact mode; the 4/6-bit dense weights account for +0.002 of it, INT8 activations for the rest.
+
 ## Notes
 
 * Prefill chunk is 8192 for this model (+8% over 4096); `prefill_chunk = "auto"` in the config.

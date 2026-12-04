@@ -38,7 +38,7 @@ fn v(b: &Buffer) -> View<'_> { View::new(b) }
 
 /// Batch size from which the sorted tensor-op path beats the per-row gather matvec.
 pub const PREFILL_MIN_T: usize = 24;
-pub fn a8_enabled() -> bool { static A: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *A.get_or_init(|| std::env::var("BOZEN_A8").map(|v| v != "0").unwrap_or(true)) }
+pub fn a8_enabled() -> bool { static A: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *A.get_or_init(|| std::env::var("BOZEN_EXACT").is_err() && std::env::var("BOZEN_A8").map(|v| v != "0").unwrap_or(true)) }
 fn a8_gate_up_only() -> bool { static A: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *A.get_or_init(|| std::env::var("BOZEN_A8_DOWN").map(|v| v == "0").unwrap_or(false)) }
 pub fn a8f_rb() -> usize { static A: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *A.get_or_init(|| std::env::var("A8F_RB").ok().and_then(|v| v.parse().ok()).unwrap_or(1)) }
 pub fn a8f_enabled() -> bool { static A: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *A.get_or_init(|| std::env::var("BOZEN_A8F").map(|v| v != "0").unwrap_or(true)) }

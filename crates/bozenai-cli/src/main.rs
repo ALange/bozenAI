@@ -1317,7 +1317,7 @@ fn apply_requant_env(st: &mut Store, dev: &metal_rt::Device, model: &Path) {
     let is_moe4 = matches!(config::arch(model), Some((config::Arch::Qwen4Moe, _)));
     if !matches!(config::arch(model), Some((config::Arch::Qwen, _))) && !is_moe4 { return; }
     if is_moe4 {   // Qwen4-35B-A3B: 4-bit copies of the dense GDN / shared-expert / hyper-connection tensors (calibrated), routed experts are 4-bit already
-        let no_calib = std::env::var("BOZEN_NO_CALIB").is_ok();
+        let no_calib = std::env::var("BOZEN_NO_CALIB").is_ok() || std::env::var("BOZEN_EXACT").is_ok();   // BOZEN_EXACT: checkpoint weights, no INT8 activations
         let ds = if no_calib { None } else { arch::qwen4_moe::dev::load_dense_stats(&cache_dir(model).join("calib_dense.bin")) };
         if let Ok(cats) = std::env::var("BOZEN_REQD") { requant_dense_moe(st, &cats, None, ds.as_ref()); }   // simulation in the 8-bit container (quality tests)
         if let Ok(cats) = std::env::var("BOZEN_REQD6") { unsafe { std::env::set_var("BOZEN_D4_BITS", "6") }; requant_dense_moe(st, &cats, None, ds.as_ref()); unsafe { std::env::remove_var("BOZEN_D4_BITS") }; }
