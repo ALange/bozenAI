@@ -51,7 +51,7 @@ context_gen = 300     # tokens decoded at each context length
 [engine]
 calib = true          # one-time activation calibration for the 4-bit weights on first use (--no-calib skips it)
 spec_depth = "auto"   # auto (adaptive 2/3) | 1 | 2 | 3
-prefill_chunk = "auto"  # tokens per prefill pass (auto: 4096; 8192 for Qwen4-35B-A3B)
+prefill_chunk = "auto"  # tokens per prefill pass (auto: 4096; 16384 for Qwen4-35B-A3B)
 a8_prefill = true     # int8-activation MoE prefill kernels
 resident = true       # keep weights resident in GPU memory (Metal residency set)
 experts_4bit = "default"  # 4-bit expert sidecars: "default" (activation-weighted, built on first use) | "off"

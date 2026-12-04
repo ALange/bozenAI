@@ -15,8 +15,8 @@ pub const PLE_LAYER: usize = 1;
 /// Dispatches per profiled stage (diagnostics for `q4m-profile`).
 pub static STAGE_DISP: std::sync::Mutex<std::collections::BTreeMap<String, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 /// Prefill chunks of at least this many tokens gather their PLE rows on the GPU.
-/// Prefill chunk (tokens per pass): 8192 measured +8% prefill over 4096 on this model (weights are read once per chunk); BOZEN_CHUNK overrides.
-pub fn prefill_chunk() -> usize { std::env::var("BOZEN_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(8192) }
+/// Prefill chunk (tokens per pass): 8192 measured +8% prefill over 4096 on this model, 16384 another +1.5% at 16k-32k (weights are read once per chunk); BOZEN_CHUNK overrides.
+pub fn prefill_chunk() -> usize { std::env::var("BOZEN_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(16384) }
 pub const GPU_PLE_MIN_T: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Debug)]

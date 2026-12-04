@@ -97,7 +97,7 @@ The default costs +0.005 NLL (0.5%) against the exact mode; the 4/6-bit dense we
 
 ## Notes
 
-* Prefill chunk is 8192 for this model (+8% over 4096); `prefill_chunk = "auto"` in the config.
+* Prefill chunk is 16384 for this model (+8% over 4096 at 8192, another +1.5% at 16k-32k); `prefill_chunk = "auto"` in the config.
 * Prefill PLE rows are gathered on the GPU (`ple_prefill`), decode and verify rows as before.
 * Adaptive speculation depth has a third state (1 draft) for text where the second draft is rarely accepted.
 * Images: the Qwen3-VL-style tower and the M-RoPE kernel set are carried over (hidden 2048 output). Token counts equal oMLX 0.8.5's on
