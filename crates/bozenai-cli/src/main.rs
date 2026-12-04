@@ -4601,8 +4601,8 @@ fn help_for(cmd: &str) -> Option<&'static str> {
   used to stay inside --memory-gb (default: Metal's recommended working set). --model M loads M at start and answers requests that name no
   installed model. Per-model settings (context, sequence slots, prefix cache, sampling defaults, thinking, pinned, autoload) are edited in
   the dashboard's Models tab (PUT /admin/api/models/NAME/settings) and kept in models.json next to the config file; the flags above are the
-  defaults. Context, slots and prefix cache apply at the next load, the rest immediately. Only one model per architecture family
-  (Flash Next, Qwen4-35B-A3B, Qwen3.8-27B) can be loaded at a time. --api-key K protects /v1/* and /admin/* (Authorization: Bearer K).
+  defaults. Context, slots and prefix cache apply at the next load, the rest immediately. Models of the same family can be loaded together
+  (each has its own prefix cache). --api-key K protects /v1/* and /admin/* (Authorization: Bearer K).
   --idle-unload MIN unloads unpinned models that were idle that long. Chat and embedding models can be loaded side by side.
   --concurrency N (2..8): decode up to N requests together on the batched kernel set; --ctx is then the context of each slot
   (default 65536; memory grows with N x ctx).

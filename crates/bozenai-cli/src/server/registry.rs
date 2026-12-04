@@ -83,8 +83,6 @@ impl State {
 
 struct Entry {
     name: String, path: PathBuf, kind: Kind, arch: String,
-    /// models of one domain share process-global state (prefix caches), so only one of them can be loaded at a time
-    domain: Option<&'static str>,
     size_gb: f64, settings: Settings, state: State, handle: Option<Handle>,
     stop: Arc<AtomicBool>, inflight: Arc<AtomicUsize>,
     last_used: Instant, loaded_at: Option<Instant>, load_secs: f64,
@@ -102,6 +100,8 @@ pub struct Registry {
     started: Instant,
     defaults: Settings,
 }
+
+static NEXT_ENGINE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Keeps a model busy (not evictable, not unloadable before the request ends).
 pub struct Lease { pub handle: Handle, pub name: String, inflight: Arc<AtomicUsize> }
@@ -121,10 +121,9 @@ impl Registry {
             if !arch.implemented() { continue; }
             let name = d.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
             let kind = if arch == config::Arch::EmbeddingGemma2 { Kind::Embed } else { Kind::Chat };
-            let domain = match arch { config::Arch::Qwen => Some("qwen4_exp"), config::Arch::Qwen4Moe => Some("qwen4_moe"), config::Arch::Qwen35 => Some("qwen3_5"), _ => None };
             let mut settings = defaults.clone();
             if let Some(o) = saved.get(&name) { let _ = settings.apply(o); }
-            entries.push(Entry { name, size_gb: dir_gb(&d), path: d, kind, arch: mt, domain, settings, state: State::Unloaded, handle: None,
+            entries.push(Entry { name, size_gb: dir_gb(&d), path: d, kind, arch: mt, settings, state: State::Unloaded, handle: None,
                                  stop: Arc::new(AtomicBool::new(false)), inflight: Arc::new(AtomicUsize::new(0)), last_used: Instant::now(), loaded_at: None, load_secs: 0.0, live: None });
         }
         Arc::new(Registry { inner: Mutex::new(entries), cv: Condvar::new(), budget_gb, default_model: Mutex::new(None), api_key, autoload, started: Instant::now(), defaults })
@@ -137,9 +136,8 @@ impl Registry {
         if !arch.implemented() { return Err(format!("{mt}: {}", arch.label())); }
         let name = d.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
         let kind = if arch == config::Arch::EmbeddingGemma2 { Kind::Embed } else { Kind::Chat };
-        let domain = match arch { config::Arch::Qwen => Some("qwen4_exp"), config::Arch::Qwen4Moe => Some("qwen4_moe"), config::Arch::Qwen35 => Some("qwen3_5"), _ => None };
         let mut g = self.inner.lock().unwrap();
-        g.push(Entry { name, size_gb: dir_gb(d), path: d.to_path_buf(), kind, arch: mt, domain, settings: self.defaults.clone(), state: State::Unloaded, handle: None,
+        g.push(Entry { name, size_gb: dir_gb(d), path: d.to_path_buf(), kind, arch: mt, settings: self.defaults.clone(), state: State::Unloaded, handle: None,
                        stop: Arc::new(AtomicBool::new(false)), inflight: Arc::new(AtomicUsize::new(0)), last_used: Instant::now(), loaded_at: None, load_secs: 0.0, live: None });
         Ok(())
     }
@@ -233,29 +231,21 @@ impl Registry {
             State::Unloading => return Err(format!("{name} is unloading; try again in a moment")),
             _ => {}
         }
-        // 1. a model of the same domain shares process-global caches: replace it
-        // 2. otherwise evict least-recently-used idle, unpinned models until this one fits the budget
+        // evict least-recently-used idle, unpinned models until this one fits the budget
         let need = g[i].size_gb * 1.05;
         let deadline = Instant::now() + Duration::from_secs(600);
         loop {
             let busy: Vec<usize> = (0..g.len()).filter(|&j| j != i && matches!(g[j].state, State::Loading | State::Ready | State::Unloading)).collect();
             let used: f64 = busy.iter().map(|&j| g[j].size_gb * 1.05).sum();
-            let clash = busy.iter().copied().find(|&j| g[j].domain.is_some() && g[j].domain == g[i].domain);
-            let over = used + need > self.budget_gb;
-            if clash.is_none() && !over { break; }
+            if used + need <= self.budget_gb { break; }
             if busy.iter().any(|&j| g[j].state == State::Unloading) {   // an eviction is already running: wait for it
                 if Instant::now() > deadline { return Err("timed out waiting for another model to unload".into()); }
                 g = self.cv.wait_timeout(g, Duration::from_secs(2)).unwrap().0; continue;
             }
-            let pick = if let Some(j) = clash { Some(j) } else {
-                busy.iter().copied().filter(|&j| g[j].state == State::Ready && !g[j].settings.pinned && g[j].inflight.load(Ordering::SeqCst) == 0).min_by_key(|&j| g[j].last_used)
-            };
+            let pick = busy.iter().copied().filter(|&j| g[j].state == State::Ready && !g[j].settings.pinned && g[j].inflight.load(Ordering::SeqCst) == 0).min_by_key(|&j| g[j].last_used);
             let Some(j) = pick else {
-                let why = if let Some(j) = clash { format!("{} (same architecture as {name}) is loaded and busy or pinned", g[j].name) }
-                          else { format!("not enough memory budget: {name} needs ~{need:.0} GB, {used:.0} GB of {:.0} GB are used by pinned or busy models", self.budget_gb) };
-                return Err(why);
+                return Err(format!("not enough memory budget: {name} needs ~{need:.0} GB, {used:.0} GB of {:.0} GB are used by pinned, loading or busy models", self.budget_gb));
             };
-            if g[j].state == State::Loading || g[j].inflight.load(Ordering::SeqCst) > 0 { return Err(format!("{} is busy and cannot be replaced right now", g[j].name)); }
             eprintln!("[registry] unloading {} to make room for {name}", g[j].name);
             Self::begin_unload(&mut g[j]);
         }
@@ -301,7 +291,6 @@ impl Registry {
             "idle_s": if e.state == State::Ready { json!(e.last_used.elapsed().as_secs()) } else { Value::Null },
             "load_s": if e.loaded_at.is_some() { json!((e.load_secs * 10.0).round() / 10.0) } else { Value::Null },
             "settings": e.settings.to_json(),
-            "same_arch_exclusive": e.domain.is_some(),
         })).collect();
         json!({"memory": {"budget_gb": self.budget_gb, "loaded_gb": ((used * 10.0).round() / 10.0).max(0.0)}, "uptime_s": self.started.elapsed().as_secs(), "models": list})
     }
@@ -327,6 +316,8 @@ impl Registry {
 
     fn model_thread(self: Arc<Self>, name: String, path: PathBuf, kind: Kind, st: Settings, stop: Arc<AtomicBool>, inflight: Arc<AtomicUsize>) {
         let t0 = Instant::now();
+        // a fresh id per load: the process-wide prefix caches keep one cache per engine id, so models of one family never share state
+        crate::prefix::set_engine_id(NEXT_ENGINE_ID.fetch_add(1, Ordering::SeqCst) + 1);
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match kind {
             Kind::Chat => self.chat_engine(&name, &path, &st, &stop, &inflight, t0),
             Kind::Embed => self.embed_engine(&name, &path, &stop, &inflight, t0),

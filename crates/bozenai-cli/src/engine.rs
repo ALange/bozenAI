@@ -27,7 +27,14 @@ pub struct GenReq<'a> {
 
 /// Prompt tokens the last `generate` call restored from the prefix cache (engines without one leave it at 0).
 /// The server resets it before each request and reads it afterwards.
-pub static LAST_CACHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Prompt tokens served from the prefix cache by the request this thread last ran (thread-local: every loaded model has its own engine thread).
+pub struct LastCached;
+thread_local! { static LAST_CACHED_TL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+impl LastCached {
+    pub fn store(&self, v: usize, _o: std::sync::atomic::Ordering) { LAST_CACHED_TL.with(|c| c.set(v)); }
+    pub fn load(&self, _o: std::sync::atomic::Ordering) -> usize { LAST_CACHED_TL.with(|c| c.get()) }
+}
+pub static LAST_CACHED: LastCached = LastCached;
 
 pub struct GenStats {
     pub n: usize,
@@ -122,7 +129,7 @@ struct Qwen35 {
     _own: OwnedStore,
 }
 
-impl Drop for Qwen35 { fn drop(&mut self) { qwen35::prefix::disable(); } }
+impl Drop for Qwen35 { fn drop(&mut self) { qwen35::prefix::forget(); } }
 
 impl Qwen35 {
     /// Image inputs of a prompt: features at the pad rows (tower loaded on first use, features cached by content),

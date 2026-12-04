@@ -16,12 +16,12 @@ impl StateSnap {
 struct LayerKv { k: Vec<u8>, v: Vec<u8>, raw: Vec<u8>, pooled: Vec<u8> }
 struct Entry { tokens: Vec<u32>, next: u32, kv: Vec<LayerKv>, snaps: Vec<Arc<StateSnap>>, used: u64 }
 pub struct PrefixCache { entries: Vec<Entry>, tick: u64, budget: usize }
-pub static CACHE: Mutex<Option<PrefixCache>> = Mutex::new(None);
+pub static CACHE: crate::prefix::PerEngine<PrefixCache> = crate::prefix::PerEngine::new();
 
 pub fn enable(budget_gb: f64) { *CACHE.lock().unwrap() = Some(PrefixCache { entries: vec![], tick: 0, budget: (budget_gb * 1e9) as usize }); }
 pub fn disable() { *CACHE.lock().unwrap() = None; }
 /// Drop every cached prefix (host copies) and the published usage: called when the engine is unloaded.
-pub fn clear() { *CACHE.lock().unwrap() = None; *PUBLISHED.lock().unwrap() = None; }
+pub fn clear() { CACHE.forget(); *PUBLISHED.lock().unwrap() = None; }
 pub fn enabled() -> bool { CACHE.lock().unwrap().is_some() }
 /// (entries, bytes held, budget bytes) for the serve dashboard; `None` while the cache is off.
 /// Usage published by the other architectures' prefix caches (27B, Inkling 2): (entries, bytes, budget).

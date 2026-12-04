@@ -5,20 +5,22 @@
 use super::attn::KvCache;
 use super::model::SeqState;
 use super::{HD, NKV};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub struct StateSnap { pub b: usize, gdn: Vec<(Vec<u8>, Vec<u8>)> }
 impl StateSnap { fn bytes(&self) -> usize { self.gdn.iter().map(|(a, b)| a.len() + b.len()).sum() } }
 struct LayerKv { k: Vec<u8>, v: Vec<u8> }
 struct Entry { tokens: Vec<u32>, next: u32, kv: Vec<LayerKv>, mtp: LayerKv, mtp_len: usize, snaps: Vec<Arc<StateSnap>>, used: u64 }
 pub struct PrefixCache { entries: Vec<Entry>, tick: u64, budget: usize }
-static CACHE: Mutex<Option<PrefixCache>> = Mutex::new(None);
+static CACHE: crate::prefix::PerEngine<PrefixCache> = crate::prefix::PerEngine::new();
 
 pub fn enable(budget_gb: f64) {
     *CACHE.lock().unwrap() = Some(PrefixCache { entries: vec![], tick: 0, budget: (budget_gb * 1e9) as usize });
     crate::prefix::publish(0, 0, (budget_gb * 1e9) as usize);
 }
 pub fn disable() { *CACHE.lock().unwrap() = None; }
+/// Drop this engine's cache entirely (engine unload).
+pub fn forget() { CACHE.forget(); }
 pub fn enabled() -> bool { CACHE.lock().unwrap().is_some() }
 
 fn cp(dst: *mut u8, src: *const u8, n: usize) { unsafe { std::ptr::copy_nonoverlapping(src, dst, n) } }
