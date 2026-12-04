@@ -91,7 +91,7 @@ pub fn serve(a: &[String]) -> Result<(), String> {
     if vcfg.is_some() { eprintln!("vision: image inputs accepted (image_url data URIs; the vision tower loads on the first image)"); }
     let tool_fmt = match config::arch(&model) {
         Some((config::Arch::Inkling2, _)) => Some(crate::chat::ToolFmt::Inkling),
-        Some((config::Arch::Qwen | config::Arch::Qwen35, _)) => Some(crate::chat::ToolFmt::QwenXml),
+        Some((config::Arch::Qwen | config::Arch::Qwen4Moe | config::Arch::Qwen35, _)) => Some(crate::chat::ToolFmt::QwenXml),
         _ => None,
     };
     let shared = Arc::new(Shared { tx, tk: tk.clone(), mname, def_max_tokens, def_temp, def_top_p, def_top_k, thinking, format, vcfg, tool_fmt });

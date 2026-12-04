@@ -1,0 +1,65 @@
+# Qwen4-35B-A3B (`qwen4_moe`)
+
+`Qwen/Qwen4-35B-A3B` has the layer design of Qwen3.8 Flash Next (`qwen4_exp`) — gated-delta-net and QSA-indexed attention layers,
+4-stream hyper-connections, sparse MoE with a shared expert, one PLE (n-gram) layer, an MTP head, a Qwen3-VL-style vision tower —
+at other dimensions:
+
+| | Flash Next | Qwen4-35B-A3B |
+|---|---|---|
+| hidden / layers | 2560 / 48 | 2048 / 40 |
+| attention heads (KV) | 24 (2) | 16 (2) |
+| GDN value heads | 48 | 32 |
+| hc_lowrank | 320 | 256 |
+| experts / top-k / expert width | 512 / 10 / 640 | 256 / 8 / 512 |
+| PLE n-gram tables | 6-bit, base 2e7 | 4-bit (oQ4e), base 1e7, padded to 512 |
+
+The kernels hard-code these sizes (as the Flash Next ones do), so this architecture has its **own complete kernel set**
+(`kernels::qwen4_moe`, `qwen4_moe_batch`, `qwen4_moe_vlm`, `qwen4_moe_vision`) and arch module (`arch::qwen4_moe`), copied from
+Flash Next and re-dimensioned. `config::classify` accepts a `qwen4_moe` config only with exactly this geometry
+(`arch::qwen4_moe::dims::check`, names every mismatching field); a `qwen4_moe` config with hidden 2560 is the Flash Next model renamed
+and goes to the Flash engine.
+
+## Checkpoints
+
+MLX affine-quantized conversions (`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`, `-oQ6e-mtp`, same tensor names as the Flash Next ones).
+The bf16 original (113 GB, HF tensor names, fused expert tensors) is not loaded. The tokenizer is the Qwen3.5 vocabulary:
+checkpoints without a top-level `tokenizer.json` use `tokenizer-compat/`. Chat uses the Qwen4 template (`arch::qwen4::prompt`).
+The PLE n-gram tables are read as 4- or 6-bit (taken from the tensors); hash multipliers and head sizes are checked against the
+checkpoint's own `layer_multipliers` / `ngram_heads_vocab_sizes` at load.
+
+## Verification
+
+* `oracle/dump_reference.py` and `oracle/dump_nll_reference.py` run MLX (oMLX's bundled Python, mlx-vlm `qwen4_exp`) on the checkpoint;
+  `bozenai q4m-test` (per-layer, logits, greedy continuation), `bozenai q4m-ppl` (teacher-forced NLL / top-1 / mean |dlogp|) and
+  `bozenai q4m-profile` (per-stage GPU time) compare and time it.
+* Greedy continuation: 48/48 and 17/17 tokens identical to MLX on two prompts, 29/48 on a third (the model is numerically
+  sensitive, see the Flash Next notes: judge by NLL, not by raw logit differences).
+* NLL, 1536 tokens: 1.1031 vs MLX 1.0969 (top-1 agreement 93.3%); 6144 tokens (sparse attention regime): 1.1225 vs 1.1275, 93.4%.
+* `cargo test`: geometry gate and classification.
+
+## Benchmark (bozenai vs oMLX 0.8.5, same checkpoint, oMLX with MTP and A8 prefill enabled, private instance)
+
+See `bench/results/` (`bench/bench_omlx_isolated.sh Qwen4-35B-A3B-oQ4e-mtp`, `OMLX_NO_VIEW=1` for oMLX >= 0.8.5; 0.8.4 only knows the
+architecture as `qwen4_exp`, the script serves a renamed view of the config for it).
+
+Prefill tok/s (code corpus; prose within 1%) / decode tok/s, bozenai vs oMLX 0.8.5 (MTP + A8 on), `bench/results/2026-12-04_0654-*`:
+
+| context | prefill bozenai | prefill oMLX | decode code bozenai | decode code oMLX |
+|---|---|---|---|---|
+| 1k | 7437 | 1508 (cold; 5971 prose) | 218 | 228 |
+| 4k | 9549 | 10222 | 210 | 199 |
+| 16k | 10008 | 11005 | 211 | 198 |
+| 64k | 10050 | 10944 | 205 | 179 |
+| 128k | 9833 | 10430 | 211 | 140 |
+
+Generation (6 code + 4 prose prompts, TTFT ~70 ms vs 95 ms): code 247 vs 250 tok/s, prose 210 vs 222 tok/s.
+Status: ahead at 1k prefill and from 16k on in decode, behind by 6-9% in prefill from 4k and by 5% in prose decode.
+Older oMLX 0.8.4 numbers (Qwen4-Exp loader; first without MTP) are in the sibling result directories.
+
+## Notes
+
+* Prefill chunk is 8192 for this model (+8% over 4096); `prefill_chunk = "auto"` in the config.
+* Prefill PLE rows are gathered on the GPU (`ple_prefill`), decode and verify rows as before.
+* Adaptive speculation depth has a third state (1 draft) for text where the second draft is rarely accepted.
+* Not done: 4-bit dense sidecars / calibration (Flash Next has them; this model runs its 8-bit dense weights), vision and
+  `--concurrency` are untested on this checkpoint.

@@ -101,7 +101,8 @@ mod tests {
 
     /// A tiny tokenizer.json: `▁hello` merges from `▁`+`h`.. ; characters outside the vocabulary use the `<0xNN>` byte tokens.
     fn tiny() -> GemmaTokenizer {
-        let dir = std::env::temp_dir().join(format!("eg2_tok_test_{}", std::process::id()));
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("eg2_tok_test_{}_{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         std::fs::create_dir_all(&dir).unwrap();
         let mut vocab: Vec<String> = ["<pad>", "<eos>", "<bos>", "<unk>", "\u{2581}", "h", "e", "l", "o", "he", "ll", "hell", "hello", "\u{2581}hello", "<|image|>"].iter().map(|s| s.to_string()).collect();
         for b in 0..256 { vocab.push(format!("<0x{b:02X}>")); }

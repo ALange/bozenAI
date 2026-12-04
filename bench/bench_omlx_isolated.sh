@@ -62,6 +62,29 @@ PY
 fi
 mkdir -p "$TMP/models/$MODEL"
 for f in "$SRC"/*; do ln -s "$f" "$TMP/models/$MODEL/$(basename "$f")"; done
+# Qwen4-35B-A3B (model_type qwen4_moe): the checkpoint keeps its tokenizer in tokenizer-compat/ (its top-level tokenizer_config.json needs
+# remote code), so link the compat tokenizer files to the top level. oMLX 0.8.4 only knows the architecture under its Qwen4-Exp name:
+# for it, serve a private view whose config.json says qwen4_exp (OMLX_NO_VIEW=1 serves the config as it is, for oMLX >= 0.8.5).
+if python3 -c "import json,sys;sys.exit(0 if json.load(open('$SRC/config.json')).get('model_type')=='qwen4_moe' else 1)" 2>/dev/null; then
+  if [ -d "$SRC/tokenizer-compat" ] && [ ! -f "$SRC/tokenizer.json" ]; then
+    for f in tokenizer.json tokenizer_config.json merges.txt vocab.json chat_template.jinja; do
+      [ -f "$SRC/tokenizer-compat/$f" ] && { rm -f "$TMP/models/$MODEL/$f"; ln -s "$SRC/tokenizer-compat/$f" "$TMP/models/$MODEL/$f"; }
+    done
+  fi
+  if [ "${OMLX_NO_VIEW:-0}" != "1" ]; then
+    rm -f "$TMP/models/$MODEL/config.json"
+    python3 - "$SRC/config.json" "$TMP/models/$MODEL/config.json" <<'PY'
+import json, sys
+c = json.load(open(sys.argv[1]))
+c["model_type"] = "qwen4_exp"; c["architectures"] = ["Qwen4ExpForConditionalGeneration"]
+c["text_config"]["model_type"] = "qwen4_exp_text"; c["vision_config"]["model_type"] = "qwen4_exp_vision"
+rp = c["text_config"].get("rope_parameters", {})
+if "rope_type" in rp: rp["type"] = rp.pop("rope_type")
+json.dump(c, open(sys.argv[2], "w"), indent=1)
+PY
+    echo "== qwen4_moe checkpoint: serving a private qwen4_exp view of it (config.json + tokenizer-compat links)"
+  fi
+fi
 echo "== serving only $MODEL on 127.0.0.1:$PORT"
 nohup "$OMLX" serve --model-dir "$TMP/models" --port "$PORT" --api-key "$KEY" --headless >"$LOG" 2>&1 &
 for _ in $(seq 1 60); do

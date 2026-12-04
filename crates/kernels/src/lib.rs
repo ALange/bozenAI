@@ -13,6 +13,8 @@ pub mod egemma2;
 pub mod qwen4;
 pub mod qwen4_exp;
 pub mod qwen4_exp_vision;
+pub mod qwen4_moe;
+pub mod qwen4_moe_vision;
 pub mod qwen35;
 pub mod qwen35_vision;
 pub mod inkling2_vision;

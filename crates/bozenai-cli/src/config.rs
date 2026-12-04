@@ -51,7 +51,7 @@ context_gen = 300     # tokens decoded at each context length
 [engine]
 calib = true          # one-time activation calibration for the 4-bit weights on first use (--no-calib skips it)
 spec_depth = "auto"   # auto (adaptive 2/3) | 1 | 2 | 3
-prefill_chunk = 4096  # tokens per prefill pass
+prefill_chunk = "auto"  # tokens per prefill pass (auto: 4096; 8192 for Qwen4-35B-A3B)
 a8_prefill = true     # int8-activation MoE prefill kernels
 resident = true       # keep weights resident in GPU memory (Metal residency set)
 experts_4bit = "default"  # 4-bit expert sidecars: "default" (activation-weighted, built on first use) | "off"
@@ -69,7 +69,7 @@ const ENV_KEYS: &[(&str, &str, fn(&str) -> Option<String>)] = &[
     ("engine.calib", "BOZEN_NO_CALIB", |v| if is_false(v) { Some("1".into()) } else { None }),
     ("serve.prefix_cache_gb", "BOZEN_PREFIX_GB", |v| Some(v.into())),
     ("engine.spec_depth", "BOZEN_SPEC_DEPTH", |v| if v == "auto" { None } else { Some(v.into()) }),
-    ("engine.prefill_chunk", "BOZEN_CHUNK", |v| Some(v.into())),
+    ("engine.prefill_chunk", "BOZEN_CHUNK", |v| if v == "auto" { None } else { Some(v.into()) }),
     ("engine.a8_prefill", "BOZEN_A8", |v| Some(if is_false(v) { "0" } else { "1" }.into())),
     ("engine.resident", "BOZEN_NO_RESIDENT", |v| if is_false(v) { Some("1".into()) } else { None }),
     ("engine.experts_4bit", "BOZEN_EXP4", |v| if v == "default" { None } else { Some(v.into()) }),
@@ -181,24 +181,30 @@ pub fn flag(a: &[String], on: &str, off: &str, cmd: &str, key: &str, default: bo
 /// One variant per architecture, each with its own kernel set (`kernels::<arch>`), model module and pipeline
 /// namespace. Nothing a kernel set needs is shared with another one.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Arch { Qwen, Qwen35, Inkling2, Qwen4, EmbeddingGemma2, Unsupported }
+pub enum Arch { Qwen, Qwen35, Inkling2, Qwen4, Qwen4Moe, EmbeddingGemma2, Unsupported }
 impl Arch {
     pub fn label(self) -> &'static str {
         match self {
-            Arch::Qwen | Arch::Qwen35 | Arch::Inkling2 | Arch::Qwen4 | Arch::EmbeddingGemma2 => "supported",
+            Arch::Qwen | Arch::Qwen35 | Arch::Inkling2 | Arch::Qwen4 | Arch::Qwen4Moe | Arch::EmbeddingGemma2 => "supported",
             Arch::Unsupported => "unsupported",
         }
     }
     /// Architectures with a `kernels::<arch>` set and an `engine::load` arm.
-    pub fn implemented(self) -> bool { matches!(self, Arch::Qwen | Arch::Qwen35 | Arch::Inkling2 | Arch::Qwen4 | Arch::EmbeddingGemma2) }
+    pub fn implemented(self) -> bool { matches!(self, Arch::Qwen | Arch::Qwen35 | Arch::Inkling2 | Arch::Qwen4 | Arch::Qwen4Moe | Arch::EmbeddingGemma2) }
 }
 
 /// Architecture and human-readable model type of a parsed `config.json`.
 fn classify(c: &serde_json::Value) -> (Arch, String) {
     let Some(mt) = c["model_type"].as_str() else { return (Arch::Unsupported, "no model_type".into()) };
     match mt {
-        // Qwen4-Exp and its renamed MoE sibling share one tensor layout
-        "qwen4_exp" | "qwen4_moe" => (Arch::Qwen, mt.into()),
+        // Qwen4-Exp (Flash Next) has its own engine; a `qwen4_moe` checkpoint with the Flash geometry (hidden 2560) is the same model renamed
+        "qwen4_exp" => (Arch::Qwen, mt.into()),
+        // Qwen4-35B-A3B: same layer design as Flash Next at other dimensions, its own kernel set (docs/qwen4-moe.md)
+        "qwen4_moe" => match crate::arch::qwen4_moe::dims::check(c) {
+            Ok(true) => (Arch::Qwen4Moe, mt.into()),
+            Ok(false) => (Arch::Qwen, mt.into()),
+            Err(e) => (Arch::Unsupported, format!("{mt} ({e})")),
+        },
         // Qwen4 (dense): the depth, vocabulary and MLP width are read from the config; the block geometry must match the kernels
         "qwen4" => match crate::arch::qwen4::dims::Dims::from_config(c) { Ok(_) => (Arch::Qwen4, mt.into()), Err(e) => (Arch::Unsupported, format!("{mt} ({e})")) },
         // EmbeddingGemma 2: multimodal embedding model (served on /v1/embeddings, not a chat model)
@@ -424,7 +430,7 @@ mod tests {
     #[test]
     fn qwen4_family() {
         // qwen4_moe is the renamed Qwen4-Exp layout
-        assert_eq!(classify(&serde_json::json!({"model_type": "qwen4_moe"})).0, Arch::Qwen);
+        assert_eq!(classify(&serde_json::json!({"model_type": "qwen4_moe"})).0, Arch::Unsupported);
         // qwen4 (dense) is gated on the block geometry the kernels implement; depth / vocab / MLP width are free
         let t = serde_json::json!({"hidden_size": 2560, "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256,
             "linear_num_key_heads": 16, "linear_num_value_heads": 48, "num_hidden_layers": 12, "vocab_size": 248320, "intermediate_size": 8192,
