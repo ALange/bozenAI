@@ -73,9 +73,10 @@ default mixed 4/6-bit dense weights (see [docs/qwen4-moe.md](docs/qwen4-moe.md))
 | decode at 16k / 64k / 128k (code) | 198 / 179 / 140 | **219 / 222 / 212** | +11% / +24% / +51% |
 | aggregate, 1 / 2 / 4 / 8 clients | 223 / 268 / 385 / 525 | **227 / 292 / 415 / 518** | ahead to 4 clients, -1% at 8 |
 
-Quality: teacher-forced NLL against the MLX reference is at or below it on all three test texts (documentation 1.1246 vs 1.1275,
-Python 0.3688 vs 0.3709, prose 1.0940 vs 1.0852 for MLX but 1.0919 for BozenAI's own 8-bit run). The mixed 4/6-bit dense weights are
-chosen per tensor class from measured sensitivity; the default costs about +0.5% NLL against the exact mode (`BOZEN_EXACT=1`).
+Quality (teacher-forced NLL over 6,144 tokens, lower is better; MLX reference / BozenAI default): documentation text 1.1275 / 1.1246,
+Python source 0.3709 / 0.3688, unseen prose 1.0852 / 1.0940 (0.8% above MLX; BozenAI's own 8-bit run is 1.0919 and exact mode 1.0890).
+The mixed 4/6-bit dense weights are chosen per tensor class from measured sensitivity; the default costs about +0.5% NLL against
+the exact mode (`BOZEN_EXACT=1`: checkpoint weights, bf16 MoE prefill, about 20% slower prefill).
 
 ### Qwen3.8-27B (dense, 4-bit + MTP)
 
@@ -141,7 +142,7 @@ Raw outputs, methodology and the chart generator are in [`bench/results/`](bench
 | **Qwen3.8-Flash-Next** | `qwen4_exp` (a `qwen4_moe` checkpoint with this geometry is the same model renamed): 48-layer hybrid MoE (gated-delta-net + sparse attention, 512 experts, hyper-connections, MTP) | MLX affine 6-bit (`oQ6e-mtp`) or GGUF; auto-derived 4-bit sidecars | **up to 1M** (native 256k) | Main target, fastest; images; `--concurrency` |
 | **Qwen3.8-27B** | `qwen3_5`: dense, 48 gated-delta-net + 16 full-attention layers, MTP | MLX affine 4-bit (g64) or GGUF | 256k | Supported; images; `--concurrency` |
 | **Inkling-2-Mini** | `inkling2_loop`: 24-layer looped MoE (layers 6-17 run 3 times), 128 experts top-8, relative-band attention, nvfp4/mxfp8 experts, DSpark drafter | MLX oQ8 (8-bit affine trunk, native nvfp4/mxfp8 experts) | 1M | Supported; images; `--concurrency` ([docs/inkling2.md](docs/inkling2.md)) |
-| **Qwen4-35B-A3B** | `qwen4_moe`: 40-layer hybrid MoE of the Flash Next design at its own dimensions (hidden 2048, 256 experts / top-8, 4-bit n-gram PLE tables, MTP), own kernel set | MLX affine (`oQ4e-mtp`; `oQ6e-mtp` also loads); calibrated mixed 4/6-bit dense weights built on first start; the bf16 original and the plain MLX 8-bit conversions are not loaded | 256k+ (1M configured) | MTP speculation, prefix cache, images and `--concurrency` (up to 8); NLL at or below the MLX reference on three test texts; `BOZEN_EXACT=1` runs the checkpoint weights ([docs/qwen4-moe.md](docs/qwen4-moe.md)) |
+| **Qwen4-35B-A3B** | `qwen4_moe`: 40-layer hybrid MoE of the Flash Next design at its own dimensions (hidden 2048, 256 experts / top-8, 4-bit n-gram PLE tables, MTP), own kernel set | MLX affine (`oQ4e-mtp`; `oQ6e-mtp` also loads); calibrated mixed 4/6-bit dense weights built on first start; the bf16 original and the plain MLX 8-bit conversions are not loaded | 256k+ (1M configured) | MTP speculation, prefix cache, images and `--concurrency` (up to 8); NLL within 1% of the MLX reference on three test texts; `BOZEN_EXACT=1` runs the checkpoint weights ([docs/qwen4-moe.md](docs/qwen4-moe.md)) |
 | **Qwen4 (dense)** | `qwen4`: gated-delta-net + QSA-indexed attention, 4-stream hyper-connections, dense SwiGLU MLP (transformers PR #51678) | MLX affine | 256k+ | Supported for the Flash-Next block geometry, text only, own chat template (reasoning effort, `tool` role) and `tokenizer-compat/` fallback, no `--concurrency` / MTP yet; verified against transformers on random-weight models, not on real weights ([docs/qwen4.md](docs/qwen4.md)) |
 | **EmbeddingGemma 2** | `embedding_gemma2`: multimodal embedding model (text, image, video, audio -> one 768-dim vector): 24-layer bidirectional Gemma encoder with per-layer inputs, Gemma 4 vision tower, conformer audio tower | MLX affine 8-bit text tower, bf16 towers | 8192 tokens per input (up to 32768 with `max_length`) | `bozenai embed` and `POST /v1/embeddings` with oMLX's request shapes; verified against mlx-vlm / oMLX ([docs/embedding-gemma2.md](docs/embedding-gemma2.md)) |
 
