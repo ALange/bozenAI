@@ -410,7 +410,15 @@ struct Store { ck: Checkpoint, model_dir: PathBuf, bufs: Vec<metal_rt::Buffer>, 
                /// packed U32 tensor -> (index into `bufs`, byte offset); whole-shard buffers until `rebuild_regions`
                tmap: std::collections::HashMap<String, (usize, usize)>, shard_buf: std::collections::HashMap<usize, usize>,
                /// tensors served from the 4-bit sidecar: name -> (index into `sbufs`, offset)
-               w_over: std::collections::HashMap<String, (usize, usize)>, sbufs: Vec<metal_rt::Buffer>, side: Vec<memmap2::Mmap> }
+               w_over: std::collections::HashMap<String, (usize, usize)>, sbufs: Vec<metal_rt::Buffer>, side: Vec<memmap2::Mmap>,
+               /// residency sets of this model's weights (released on drop, which is what makes a model unloadable)
+               res: std::cell::RefCell<Vec<metal_rt::Residency>> }
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.res.get_mut().clear();   // detach the residency sets first,
+        self.bufs.clear(); self.sbufs.clear();   // then the no-copy buffers, then (field drop) the mappings
+    }
+}
 impl Store {
     /// Packed U32 weights stay zero-copy (kernels fix up byte misalignment). Every other tensor accepted by
     /// `aux_filter` is copied once into a 16-byte-aligned arena.
@@ -435,7 +443,7 @@ impl Store {
         }
         let tmap = ck.tensors.values().filter(|t| t.dtype == weights::DType::U32).map(|t| (t.name.clone(), (t.shard, t.offset))).collect();
         let shard_buf = (0..ck.shards.len()).map(|i| (i, i)).collect();
-        Ok(Self { ck, model_dir: model.to_path_buf(), bufs, qc: Qcfg::load(model)?, aux, aux_off, tmap, shard_buf, w_over: Default::default(), sbufs: vec![], side: vec![] })
+        Ok(Self { ck, model_dir: model.to_path_buf(), bufs, qc: Qcfg::load(model)?, aux, aux_off, tmap, shard_buf, w_over: Default::default(), sbufs: vec![], side: vec![], res: Default::default() })
     }
     /// Whole-shard buffer (PLE tables address their shard files directly).
     fn shard_buffer(&self, shard: usize) -> &metal_rt::Buffer { &self.bufs[self.shard_buf[&shard]] }
@@ -780,6 +788,46 @@ pub(crate) fn load_gdn<'a>(st: &'a Store, layer: usize) -> Result<gdn::GdnWeight
         conv_w: st.view(&format!("{pre}.conv1d.weight"))?, a_log: st.view(&format!("{pre}.A_log"))?,
         dt_bias: st.view(&format!("{pre}.dt_bias"))?, norm_w: st.view(&format!("{pre}.norm.weight"))?,
     })
+}
+
+/// System wired memory (GB, from `vm_stat`) and this process's resident set (GB, from `ps`): the two numbers that must come back after an unload.
+fn mem_probe() -> (f64, f64) {
+    let out = |c: &str, a: &[&str]| std::process::Command::new(c).args(a).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    let vm = out("vm_stat", &[]);
+    let page: f64 = vm.split("page size of ").nth(1).and_then(|x| x.split_whitespace().next()).and_then(|x| x.parse().ok()).unwrap_or(16384.0);
+    let wired: f64 = vm.lines().find(|l| l.starts_with("Pages wired down")).and_then(|l| l.split(':').nth(1)).and_then(|x| x.trim().trim_end_matches('.').parse::<f64>().ok()).unwrap_or(0.0);
+    let rss: f64 = out("ps", &["-o", "rss=", "-p", &std::process::id().to_string()]).trim().parse::<f64>().unwrap_or(0.0);
+    (wired * page / 1e9, rss * 1024.0 / 1e9)
+}
+
+/// `bozenai unload-test --model M [--cycles 3] [--ctx 4096]`: load the engine, generate a few tokens, drop it, and report wired / resident memory
+/// at each step. A model can only be served next to others (and unloaded from the dashboard) when the memory really comes back.
+fn unload_test(a: &[String]) -> Result<(), String> {
+    let model = config::resolve_model(a)?;
+    let cycles: usize = arg_val(a, "--cycles").and_then(|v| v.parse().ok()).unwrap_or(3);
+    let ctx: usize = arg_val(a, "--ctx").and_then(|v| v.parse().ok()).unwrap_or(4096);
+    let dev = metal_rt::Device::new()?;
+    let tk = tokenizer::Tokenizer::load(&model)?;
+    let (w0, r0) = mem_probe();
+    println!("baseline: wired {w0:.1} GB, process resident {r0:.1} GB");
+    let mut worst = 0f64;
+    for c in 1..=cycles {
+        let t0 = Instant::now();
+        let mut engine = engine::load(&model, &dev, ctx)?;
+        let ids = tk.encode(&engine.render(&[("user", "Say hello in one short sentence.")], false, tokenizer::Effort::Low));
+        let mut out = Vec::new();
+        engine.generate(engine::GenReq { ids: &ids, max_tokens: 24, ctx, sampling: None }, &mut |t| out.push(t))?;
+        let (w1, r1) = mem_probe();
+        println!("cycle {c}: loaded + generated {} tokens in {:.1?} (\"{}\"): wired {w1:.1} GB, resident {r1:.1} GB", out.len(), t0.elapsed(), tk.decode(&out).trim().chars().take(40).collect::<String>());
+        drop(engine);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let (w2, r2) = mem_probe();
+        println!("         unloaded: wired {w2:.1} GB, resident {r2:.1} GB  (wired {:+.1} GB vs baseline, resident {:+.1} GB)", w2 - w0, r2 - r0);
+        worst = worst.max(w2 - w0);
+    }
+    if worst > 2.0 { return Err(format!("memory did not come back: wired still {worst:.1} GB above the baseline")); }
+    println!("unload-test: memory returned after every cycle");
+    Ok(())
 }
 
 fn gdn_test(model: PathBuf, golden: PathBuf) -> Result<(), String> {
@@ -1462,7 +1510,7 @@ fn open_model(model: &Path, dev: &metal_rt::Device) -> Result<Store, String> {
     if std::env::var("BOZEN_NO_RESIDENT").is_err() {
         let t1 = Instant::now();
         let mut all: Vec<metal_rt::Buffer> = st.bufs.clone(); all.extend(st.sbufs.iter().cloned()); all.push(st.aux.clone());
-        dev.make_resident(&all)?;
+        st.res.get_mut().push(dev.make_resident(&all)?);
         eprintln!("residency set: {} buffers, {:.1} GB wired in {:.1?}", all.len(), all.iter().map(|b| metal_rt::buffer_len(b)).sum::<usize>() as f64 / 1e9, t1.elapsed());
     }
     Ok(st)
@@ -3455,7 +3503,7 @@ fn bench_overlap(a: &[String]) -> Result<(), String> {
     let tk = tokenizer::Tokenizer::load(&model)?;
     let st_ = open_model(&model, &dev)?;
     let dev2 = dev.with_new_queue()?;
-    { let mut all: Vec<metal_rt::Buffer> = st_.bufs.clone(); all.extend(st_.sbufs.iter().cloned()); all.push(st_.aux.clone()); dev2.make_resident(&all)?; }
+    { let mut all: Vec<metal_rt::Buffer> = st_.bufs.clone(); all.extend(st_.sbufs.iter().cloned()); all.push(st_.aux.clone()); let _r2 = dev2.make_resident(&all)?; std::mem::forget(_r2); }
     let m = model::Model::load(&st_)?;
     let chunk = prefill_chunk();
     let mut text = String::new();
@@ -4514,7 +4562,7 @@ fn bench_remote(a: &[String], url: &str, so: (f32, f32, usize, u64), reps: usize
     Ok(())
 }
 
-const DEV_COMMANDS: &[&str] = &["dev", "batch-bench", "batch-test", "vision-pre-test", "vit-test", "bench-qmv-wide", "inspect", "qmv-test", "hc-test", "moe-test", "bench-gemm", "bench-qgemm", "bench-moe", "gdn-test", "bench-gdn", "profile-gdn", "attn-test", "bench-attn", "bench-dispatch", "inkling-test", "inkling-load", "ink-vit-test", "model-test", "layer-test", "tok-test", "tok-dump", "generate-dev", "profile-model", "moe-prefill-test", "hc-fused-test", "bench-moe-t", "bench-moe-prefill", "bench-moe-stages", "bench-hc-stages", "idx-test", "decode-bench", "mtp-accept", "spec-test", "verify-test", "row-diag", "prefill-test", "det-test", "pf-det", "chat-test", "bench-overlap", "bench-i8", "bench-dense-a8", "chunk-test", "bench-layout-i8", "bench-layout-in", "bench-qmv-mt", "bench-hc-prefill", "ppl", "bench-layout", "bench-moe-a8", "bench-bw", "bench-qmv", "q35-test", "q35-probe", "q35-recur", "q35-bench-qmv", "q35-bench-qverify", "qverify-unit", "qverify-probe", "attn-row-test", "verify-diff", "q35-profile", "q35-bench-attn", "q35-gqa-test", "q35-bench-a8", "q35-mtp-tf", "gguf-diff", "q4-test", "eg2-tok-test", "eg2-test", "eg2-vision-test", "eg2-audio-test", "eg2-video-test", "q4m-test", "q4m-ppl", "q4m-profile"];
+const DEV_COMMANDS: &[&str] = &["dev", "batch-bench", "batch-test", "vision-pre-test", "vit-test", "bench-qmv-wide", "inspect", "qmv-test", "hc-test", "moe-test", "bench-gemm", "bench-qgemm", "bench-moe", "gdn-test", "bench-gdn", "profile-gdn", "attn-test", "bench-attn", "bench-dispatch", "inkling-test", "inkling-load", "ink-vit-test", "model-test", "layer-test", "tok-test", "tok-dump", "generate-dev", "profile-model", "moe-prefill-test", "hc-fused-test", "bench-moe-t", "bench-moe-prefill", "bench-moe-stages", "bench-hc-stages", "idx-test", "decode-bench", "mtp-accept", "spec-test", "verify-test", "row-diag", "prefill-test", "det-test", "pf-det", "chat-test", "bench-overlap", "bench-i8", "bench-dense-a8", "chunk-test", "bench-layout-i8", "bench-layout-in", "bench-qmv-mt", "bench-hc-prefill", "ppl", "bench-layout", "bench-moe-a8", "bench-bw", "bench-qmv", "q35-test", "q35-probe", "q35-recur", "q35-bench-qmv", "q35-bench-qverify", "qverify-unit", "qverify-probe", "attn-row-test", "verify-diff", "q35-profile", "q35-bench-attn", "q35-gqa-test", "q35-bench-a8", "q35-mtp-tf", "gguf-diff", "q4-test", "eg2-tok-test", "eg2-test", "eg2-vision-test", "eg2-audio-test", "eg2-video-test", "q4m-test", "q4m-ppl", "q4m-profile", "unload-test"];
 
 const HELP: &str = "bozenai - fast local LLM inference on Apple Silicon (Metal)
 
@@ -5295,6 +5343,7 @@ fn run() -> Result<(), String> {
         Some("eg2-audio-test") => arch::egemma2::dev::audio_test(Path::new(&arg(2, "bozenai eg2-audio-test <model_dir> <golden_dir> <wav>...")?), Path::new(&arg(3, "golden_dir")?), &a[4..]),
         Some("eg2-video-test") => arch::egemma2::dev::video_test(Path::new(&arg(2, "bozenai eg2-video-test <model_dir> <golden_dir>")?), Path::new(&arg(3, "golden_dir")?)),
         Some("q4m-profile") => arch::qwen4_moe::dev::profile_model(arg(2, "bozenai q4m-profile <model_dir> [prefill_tokens]")?.into(), a.get(3).and_then(|v| v.parse().ok()).unwrap_or(2048)),
+        Some("unload-test") => unload_test(&a),
         Some("q4m-ppl") => arch::qwen4_moe::dev::ppl(&a),
         Some("q4m-test") => arch::qwen4_moe::dev::model_test(arg(2, "bozenai q4m-test <model_dir> <oracle_dir> <prompt>")?.into(), arg(3, "bozenai q4m-test <model_dir> <oracle_dir> <prompt>")?.into(), arg(4, "bozenai q4m-test <model_dir> <oracle_dir> <prompt>")?),
         Some("q4-test") => q4_test(arg(2, "bozenai q4-test <model_dir> <golden_dir>")?.into(), arg(3, "bozenai q4-test <model_dir> <golden_dir>")?.into()),

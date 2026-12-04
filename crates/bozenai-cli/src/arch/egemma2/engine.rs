@@ -49,6 +49,8 @@ pub struct Embedder {
     audio: Option<(Audio<'static>, AudioScratch)>,
     audio_dims: Option<AudioDims>,
     cfg: serde_json::Value,
+    /// weight stores (text tower, then the lazily loaded vision / audio towers); declared last so they drop last
+    own: Vec<crate::engine::OwnedStore>,
 }
 
 impl Embedder {
@@ -57,10 +59,10 @@ impl Embedder {
         let dims = TextDims::from_config(&cfg)?;
         let t0 = std::time::Instant::now();
         let st = crate::Store::open(path, dev, &|n| n.starts_with("language_model"))?;
-        let store: &'static crate::Store = Box::leak(Box::new(st));
+        let (store, own) = crate::engine::OwnedStore::new(st);
         if std::env::var("BOZEN_NO_RESIDENT").is_err() {
             let mut all: Vec<metal_rt::Buffer> = store.bufs.clone(); all.push(store.aux.clone());
-            dev.make_resident(&all)?;
+            store.res.borrow_mut().push(dev.make_resident(&all)?);
         }
         let model = TextModel::load(store, dims.clone())?;
         eprintln!("[embedding model loaded in {:.2?}]", t0.elapsed());
@@ -68,7 +70,7 @@ impl Embedder {
         let name = path.file_name().and_then(|x| x.to_str()).unwrap_or("embedding-gemma2").to_string();
         let vit_dims = VitDims::from_config(&cfg, path)?;
         let audio_dims = AudioDims::from_config(&cfg, path)?;
-        Ok(Self { model, kernels: Kernels::new(dev.clone()), dev: dev.clone(), tk: GemmaTokenizer::load(path)?, sc, name, model_dir: path.to_path_buf(), vit: None, vit_dims, audio: None, audio_dims, cfg })
+        Ok(Self { model, kernels: Kernels::new(dev.clone()), dev: dev.clone(), tk: GemmaTokenizer::load(path)?, sc, name, model_dir: path.to_path_buf(), vit: None, vit_dims, audio: None, audio_dims, cfg, own: vec![own] })
     }
 
     pub fn out_dim(&self) -> usize { self.model.d.out_dim }
@@ -141,8 +143,9 @@ impl Embedder {
         let d = self.vit_dims.clone().ok_or("this model has no vision tower")?;
         let t0 = std::time::Instant::now();
         let st = crate::Store::open(&self.model_dir, &self.dev, &|n| n.starts_with("vision_tower") || n.starts_with("embed_vision"))?;
-        let st: &'static crate::Store = Box::leak(Box::new(st));
-        if std::env::var("BOZEN_NO_RESIDENT").is_err() { let mut all: Vec<metal_rt::Buffer> = st.bufs.clone(); all.push(st.aux.clone()); self.dev.make_resident(&all)?; }
+        let (st, own) = crate::engine::OwnedStore::new(st);
+        self.own.push(own);
+        if std::env::var("BOZEN_NO_RESIDENT").is_err() { let mut all: Vec<metal_rt::Buffer> = st.bufs.clone(); all.push(st.aux.clone()); st.res.borrow_mut().push(self.dev.make_resident(&all)?); }
         let vit = Vit::load(st, d.clone())?;
         let sc = VitScratch::new(&self.dev, &d, d.max_soft.max(d.video_max_soft) * d.pool * d.pool)?;
         eprintln!("[vision tower loaded in {:.2?}]", t0.elapsed());
@@ -155,8 +158,9 @@ impl Embedder {
         let d = self.audio_dims.clone().ok_or("this model has no audio tower")?;
         let t0 = std::time::Instant::now();
         let st = crate::Store::open(&self.model_dir, &self.dev, &|n| n.starts_with("audio_tower") || n.starts_with("embed_audio"))?;
-        let st: &'static crate::Store = Box::leak(Box::new(st));
-        if std::env::var("BOZEN_NO_RESIDENT").is_err() { let mut all: Vec<metal_rt::Buffer> = st.bufs.clone(); all.push(st.aux.clone()); self.dev.make_resident(&all)?; }
+        let (st, own) = crate::engine::OwnedStore::new(st);
+        self.own.push(own);
+        if std::env::var("BOZEN_NO_RESIDENT").is_err() { let mut all: Vec<metal_rt::Buffer> = st.bufs.clone(); all.push(st.aux.clone()); st.res.borrow_mut().push(self.dev.make_resident(&all)?); }
         let au = Audio::load(st, d.clone(), &self.dev)?;
         let frames_cap = (d.max_samples + d.frame / 2 + d.pad_multiple) / d.hop + 2;
         let sc = AudioScratch::new(&self.dev, &d, frames_cap)?;

@@ -104,9 +104,26 @@ impl Device {
 
 pub fn gpu_address(b: &Buffer) -> u64 { b.gpuAddress() }
 
+/// A residency set attached to a device's command queue: the buffers stay resident for every command buffer submitted on that queue
+/// until this handle is dropped (which detaches the set and releases the wiring), so a model can be unloaded.
+#[must_use = "dropping the handle immediately detaches the residency set"]
+pub struct Residency {
+    set: Retained<ProtocolObject<dyn MTLResidencySet>>,
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+}
+impl Drop for Residency {
+    fn drop(&mut self) {
+        self.queue.removeResidencySet(&self.set);
+        self.set.endResidency();
+        self.set.removeAllAllocations();
+        self.set.commit();
+    }
+}
+
 impl Device {
-    /// Keep `buffers` resident for every command buffer submitted on this device's queue (macOS 15+ residency sets).
-    pub fn make_resident(&self, buffers: &[Buffer]) -> Result<(), String> {
+    /// Keep `buffers` resident for every command buffer submitted on this device's queue (macOS 15+ residency sets) while the
+    /// returned handle lives.
+    pub fn make_resident(&self, buffers: &[Buffer]) -> Result<Residency, String> {
         let desc = MTLResidencySetDescriptor::new();
         let set = self.device.newResidencySetWithDescriptor_error(&desc).map_err(|e| format!("residency set: {e}"))?;
         for b in buffers {
@@ -116,7 +133,6 @@ impl Device {
         set.commit();
         set.requestResidency();
         self.queue.addResidencySet(&set);
-        std::mem::forget(set); // lives as long as the process
-        Ok(())
+        Ok(Residency { set, queue: self.queue.clone() })
     }
 }

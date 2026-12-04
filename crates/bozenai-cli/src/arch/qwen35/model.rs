@@ -73,15 +73,15 @@ impl<'a> Model<'a> {
     }
 
     /// Build the tile-repacked verify copies (`Kernels::pack_verify`) and make them resident. Q35_NO_QVNAX=1 skips.
-    pub fn pack_verify(&self, k: &mut Kernels, dev: &metal_rt::Device) -> Result<(), String> {
-        if std::env::var("Q35_NO_QVNAX").is_ok() { return Ok(()); }
+    pub fn pack_verify(&self, k: &mut Kernels, dev: &metal_rt::Device) -> Result<Option<metal_rt::Residency>, String> {
+        if std::env::var("Q35_NO_QVNAX").is_ok() { return Ok(None); }
         let t0 = std::time::Instant::now();
         let bufs = k.pack_verify(&self.verify_weights())?;
-        if std::env::var("BOZEN_NO_RESIDENT").is_err() && !bufs.is_empty() { dev.make_resident(&bufs)?; }
+        let res = if std::env::var("BOZEN_NO_RESIDENT").is_err() && !bufs.is_empty() { Some(dev.make_resident(&bufs)?) } else { None };
         if std::env::var("BOZEN_TIMING").is_ok() {
             eprintln!("[verify weights repacked: {:.1} GB in {:.0} ms]", bufs.iter().map(metal_rt::buffer_len).sum::<usize>() as f64 / 1e9, t0.elapsed().as_secs_f64() * 1e3);
         }
-        Ok(())
+        Ok(res)
     }
 
     pub fn load(st: &'a Store) -> Result<Self, String> {

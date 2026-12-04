@@ -7,6 +7,17 @@ use std::path::Path;
 
 pub type Sampling = (f32, f32, u32, u32);
 
+/// Owns a model's weight store for as long as the engine that borrows it as `&'static` lives. It must be the LAST field of the engine
+/// (fields drop in declaration order): dropping it releases the residency sets, the no-copy weight buffers and the checkpoint mappings.
+pub struct OwnedStore(*mut crate::Store);
+impl OwnedStore {
+    pub fn new(st: crate::Store) -> (&'static crate::Store, OwnedStore) {
+        let p = Box::into_raw(Box::new(st));
+        (unsafe { &*p }, OwnedStore(p))
+    }
+}
+impl Drop for OwnedStore { fn drop(&mut self) { unsafe { drop(Box::from_raw(self.0)); } } }
+
 pub struct GenReq<'a> {
     pub ids: &'a [u32],
     pub max_tokens: usize,
@@ -107,7 +118,10 @@ struct Qwen35 {
     vit: Option<(qwen35::vit::Vit, kernels::qwen35::Kernels)>,
     merge: usize,
     feat_cache: Vec<(u64, (usize, usize, usize), metal_rt::Buffer)>,
+    _own: OwnedStore,
 }
+
+impl Drop for Qwen35 { fn drop(&mut self) { qwen35::prefix::disable(); } }
 
 impl Qwen35 {
     /// Image inputs of a prompt: features at the pad rows (tower loaded on first use, features cached by content),
@@ -276,6 +290,7 @@ struct Flash {
     merge: usize,
     /// image features by content hash (LRU, newest last): (hash, grid, [tokens, H] bf16)
     feat_cache: Vec<(u64, (usize, usize, usize), metal_rt::Buffer)>,
+    _own: OwnedStore,
 }
 enum FlashMode {
     Spec(mtp::Mtp<'static>),
@@ -283,6 +298,8 @@ enum FlashMode {
     /// no MTP head in the checkpoint (e.g. a GGUF exported with --no-mtp): plain decode with each request's sampling
     NoMtp,
 }
+
+impl Drop for Flash { fn drop(&mut self) { arch::qwen4_exp::decode::release_pooled_state(); crate::prefix::clear(); } }
 
 impl Flash {
     /// Image inputs of a prompt: features at the pad rows (tower loaded on first use, features cached by content),
@@ -456,6 +473,7 @@ struct Flash4 {
     merge: usize,
     /// image features by content hash (LRU, newest last): (hash, grid, [tokens, H] bf16)
     feat_cache: Vec<(u64, (usize, usize, usize), metal_rt::Buffer)>,
+    _own: OwnedStore,
 }
 enum Flash4Mode {
     Spec(arch::qwen4_moe::mtp::Mtp<'static>),
@@ -463,6 +481,8 @@ enum Flash4Mode {
     /// no MTP head in the checkpoint (e.g. a GGUF exported with --no-mtp): plain decode with each request's sampling
     NoMtp,
 }
+
+impl Drop for Flash4 { fn drop(&mut self) { arch::qwen4_moe::decode::release_pooled_state(); arch::qwen4_moe::prefix::clear(); } }
 
 impl Flash4 {
     /// Image inputs of a prompt: features at the pad rows (tower loaded on first use, features cached by content),
@@ -626,6 +646,7 @@ struct Qwen4 {
     kernels: kernels::qwen4::Kernels,
     scratch: arch::qwen4::model::Scratch,
     dev: Device,
+    _own: OwnedStore,
 }
 impl Engine for Qwen4 {
     fn render(&self, msgs: &[(&str, &str)], thinking: bool, effort: tokenizer::Effort) -> String { arch::qwen4::prompt::chat_prompt(msgs, thinking, effort) }
@@ -656,6 +677,7 @@ struct Inkling {
     prefix_on: std::cell::Cell<bool>,
     /// `serve --concurrency`: sequence slots on the batch kernel set
     batch: Option<inkling2::batch::InkBatch>,
+    _own: OwnedStore,
 }
 
 impl Inkling {
@@ -792,7 +814,7 @@ pub fn load_for_generate(path: &Path, dev: &Device, ctx: usize, plain: Option<Sa
     crate::ensure_calibration(path)?;
     match config::arch(path) {
         Some((config::Arch::Qwen, _)) => {
-            let store = Box::leak(Box::new(open_model(path, dev)?));
+            let (store, own) = OwnedStore::new(open_model(path, dev)?);
             let model = model::Model::load(store)?;
             let mode = match plain {
                 Some(sampler) => FlashMode::Plain(sampler),
@@ -808,10 +830,10 @@ pub fn load_for_generate(path: &Path, dev: &Device, ctx: usize, plain: Option<Sa
             let mut scratch = model::Scratch::new(dev, prefill_chunk())?;
             scratch.ensure_prefill(dev, ctx)?;
             Ok(Box::new(Flash { model, mode, kernels: kernels::qwen4_exp::Kernels::new(dev.clone()), scratch, dev: dev.clone(), batch: None, store,
-                                image_token: config::vision(path), vit: None, merge: crate::vision::VisionCfg::load(path).merge, feat_cache: Vec::new() }))
+                                image_token: config::vision(path), vit: None, merge: crate::vision::VisionCfg::load(path).merge, feat_cache: Vec::new(), _own: own }))
         }
         Some((config::Arch::Qwen4Moe, _)) => {
-            let store = Box::leak(Box::new(open_model(path, dev)?));
+            let (store, own) = OwnedStore::new(open_model(path, dev)?);
             let model = arch::qwen4_moe::model::Model::load(store)?;
             let mode = match plain {
                 Some(sampler) => Flash4Mode::Plain(sampler),
@@ -827,19 +849,19 @@ pub fn load_for_generate(path: &Path, dev: &Device, ctx: usize, plain: Option<Sa
             let mut scratch = arch::qwen4_moe::model::Scratch::new(dev, arch::qwen4_moe::model::prefill_chunk())?;
             scratch.ensure_prefill(dev, ctx)?;
             Ok(Box::new(Flash4 { model, mode, kernels: kernels::qwen4_moe::Kernels::new(dev.clone()), scratch, dev: dev.clone(), batch: None, store,
-                                 image_token: config::vision(path), vit: None, merge: crate::vision::VisionCfg::load(path).merge, feat_cache: Vec::new() }))
+                                 image_token: config::vision(path), vit: None, merge: crate::vision::VisionCfg::load(path).merge, feat_cache: Vec::new(), _own: own }))
         }
         Some((config::Arch::Qwen4, _)) => {
             let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(path.join("config.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
             let dims = arch::qwen4::dims::Dims::from_config(&cfg)?;
-            let store = Box::leak(Box::new(open_model(path, dev)?));
+            let (store, own) = OwnedStore::new(open_model(path, dev)?);
             let model = arch::qwen4::model::Model::load(store, dims)?;
             let mut scratch = arch::qwen4::model::Scratch::new(dev, prefill_chunk().min(ctx.max(1)))?;
             scratch.ensure_prefill(dev, ctx)?;
-            Ok(Box::new(Qwen4 { model, kernels: arch::qwen4::dims::new_kernels(dev.clone()), scratch, dev: dev.clone() }))
+            Ok(Box::new(Qwen4 { model, kernels: arch::qwen4::dims::new_kernels(dev.clone()), scratch, dev: dev.clone(), _own: own }))
         }
         Some((config::Arch::Qwen35, _)) => {
-            let store = Box::leak(Box::new(open_model(path, dev)?));
+            let (store, own) = OwnedStore::new(open_model(path, dev)?);
             let model = arch::qwen35::model::Model::load(store)?;
             let chunk = prefill_chunk().min(ctx.max(1));
             let scratch = arch::qwen35::model::Scratch::new(dev, chunk)?;
@@ -861,17 +883,17 @@ pub fn load_for_generate(path: &Path, dev: &Device, ctx: usize, plain: Option<Sa
             };
             let mut kernels = kernels::qwen35::Kernels::new(dev.clone());
             if let Some(m) = &mtp {   // verify-row copies (speculation only): the target model and the 4-bit MTP head
-                model.pack_verify(&mut kernels, dev)?;
+                if let Some(r) = model.pack_verify(&mut kernels, dev)? { store.res.borrow_mut().push(r); }
                 if std::env::var("Q35_NO_QVNAX").is_err() {
                     let bufs = kernels.pack_verify(&m.verify_weights())?;
-                    if std::env::var("BOZEN_NO_RESIDENT").is_err() && !bufs.is_empty() { dev.make_resident(&bufs)?; }
+                    if std::env::var("BOZEN_NO_RESIDENT").is_err() && !bufs.is_empty() { store.res.borrow_mut().push(dev.make_resident(&bufs)?); }
                 }
             }
             Ok(Box::new(Qwen35 { model, kernels, scratch, mtp, dev: dev.clone(), batch: None, store, image_token: config::vision(path), vit: None,
-                                 merge: crate::vision::VisionCfg::load(path).merge, feat_cache: Vec::new() }))
+                                 merge: crate::vision::VisionCfg::load(path).merge, feat_cache: Vec::new(), _own: own }))
         }
         Some((config::Arch::Inkling2, _)) => {
-            let store = Box::leak(Box::new(open_model(path, dev)?));
+            let (store, own) = OwnedStore::new(open_model(path, dev)?);
             let model = inkling2::Model::load(store)?;
             let cap = ctx + 8;
             let scratch = inkling2::Scratch::new(dev, cap)?;
@@ -881,7 +903,7 @@ pub fn load_for_generate(path: &Path, dev: &Device, ctx: usize, plain: Option<Sa
                 Some(inkling2::dspark::DSpark::load(store, &model, &mut kernels, dev)?)
             } else { None };
             let image_token = if inkling2::vit::Vit::available(&store.ck) { config::vision(path) } else { None };
-            Ok(Box::new(Inkling { model, kernels, scratch, state, dev: dev.clone(), ds, store, image_token, vit: None, feat_cache: Vec::new(), prefix_on: std::cell::Cell::new(false), batch: None }))
+            Ok(Box::new(Inkling { model, kernels, scratch, state, dev: dev.clone(), ds, store, image_token, vit: None, feat_cache: Vec::new(), prefix_on: std::cell::Cell::new(false), batch: None, _own: own }))
         }
         Some((config::Arch::EmbeddingGemma2, mt)) => Err(format!("{}: {mt} is an embedding model, not a chat model; use `bozenai embed` or `bozenai serve` (POST /v1/embeddings)", path.display())),
         _ => match config::arch(path) {

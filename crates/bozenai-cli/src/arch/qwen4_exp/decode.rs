@@ -14,6 +14,9 @@ thread_local! { static PC_KEY: std::cell::RefCell<Option<Vec<u32>>> = const { st
 /// Prefix-cache key of the next spec_generate call (vision requests: image pads replaced by image-hash pseudo-ids, so two
 /// different images of the same size can never share cached KV). None = the token ids themselves.
 pub(crate) fn set_prefix_key(k: Option<Vec<u32>>) { PC_KEY.with(|c| *c.borrow_mut() = k); }
+/// Drop the pooled per-thread sequence state (its GPU buffers) when an engine of this architecture is unloaded.
+pub fn release_pooled_state() { STATE_POOL.with(|p| *p.borrow_mut() = None); }
+
 thread_local! { static STATE_POOL: std::cell::RefCell<Option<(usize, model::SeqState, mtp::MtpState)>> = const { std::cell::RefCell::new(None) }; }
 pub(crate) fn spec_generate(m: &model::Model, mtp: &mtp::Mtp, k: &mut Kernels, dev: &metal_rt::Device, ids: &[u32], max_tokens: usize, ctx: usize, sc: &model::Scratch, force: Option<(&str, &[u32])>, mut on_token: impl FnMut(u32))
     -> Result<(usize, usize, f64, f64), String> {

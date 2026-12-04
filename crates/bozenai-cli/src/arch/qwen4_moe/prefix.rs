@@ -20,6 +20,8 @@ pub static CACHE: Mutex<Option<PrefixCache>> = Mutex::new(None);
 
 pub fn enable(budget_gb: f64) { *CACHE.lock().unwrap() = Some(PrefixCache { entries: vec![], tick: 0, budget: (budget_gb * 1e9) as usize }); }
 pub fn disable() { *CACHE.lock().unwrap() = None; }
+/// Drop every cached prefix (host copies) and the published usage: called when the engine is unloaded.
+pub fn clear() { *CACHE.lock().unwrap() = None; *PUBLISHED.lock().unwrap() = None; }
 pub fn enabled() -> bool { CACHE.lock().unwrap().is_some() }
 /// (entries, bytes held, budget bytes) for the serve dashboard; `None` while the cache is off.
 /// Usage published by the other architectures' prefix caches (27B, Inkling 2): (entries, bytes, budget).
