@@ -61,6 +61,12 @@ oMLX's 262,144-token limit: 512k by default, tested to 1,048,576 tokens.
 
 ### Qwen4-35B-A3B (MoE, oQ4e + MTP): faster decode and first token, prefill within 5%
 
+![BozenAI vs oMLX on Qwen4-35B-A3B from 1k to 1M tokens of context](docs/bench-qwen4-35b-a3b-1m.png)
+
+Up to the model's full 1M-token context (code prompts, one cold run per point): BozenAI's decode stays at 155 tok/s at 1M where oMLX
+drops to 60 (2.6x), and a 1M-token prompt prefills in 2 min 27 s versus 3 min 8 s (+28%). oMLX is 2-7% faster at prefill between 16k and
+128k. Raw results: `bench/results/2026-12-04_0939-isolated-Qwen4-35B-A3B-oQ4e-mtp/`; the image is made by `bench/make_1m_chart.py`.
+
 Against oMLX 0.8.5 on the same `oQ4e-mtp` checkpoint (oMLX with MTP and A8 prefill enabled, private instance). BozenAI ran its
 default mixed 4/6-bit dense weights (see [docs/qwen4-moe.md](docs/qwen4-moe.md)); full numbers in `bench/results/2026-12-04_0654-*`.
 
